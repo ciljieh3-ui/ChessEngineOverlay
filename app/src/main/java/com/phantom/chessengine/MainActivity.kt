@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import java.io.File
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -44,6 +45,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        showLastCrashIfAny()
         val engine = EngineBridge(this)
         moveSelector = MoveSelector(session, cfg, engine)
 
@@ -100,6 +102,20 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun showLastCrashIfAny() {
+        try {
+            val f = File(filesDir, "last_crash.txt")
+            if (!f.exists()) return
+            val text = f.readText().take(4000)
+            f.delete()
+            AlertDialog.Builder(this)
+                .setTitle("Previous crash")
+                .setMessage(text)
+                .setPositiveButton("OK", null)
+                .show()
+        } catch (_: Exception) { }
     }
 
     private fun startOverlayFlow() {

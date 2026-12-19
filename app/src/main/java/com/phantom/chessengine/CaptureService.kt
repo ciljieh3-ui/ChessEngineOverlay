@@ -68,15 +68,18 @@ class CaptureService : Service() {
         val data = intent?.getParcelableExtra("data") as? Intent
         if (data == null) return START_NOT_STICKY
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val proj = mpm.getMediaProjection(code, data) ?: return START_NOT_STICKY
+        val proj = try { mpm.getMediaProjection(code, data) } catch (_: Exception) { null } ?: return START_NOT_STICKY
         projection = proj
         val dm = resources.displayMetrics
-        imageReader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 3)
-        virtualDisplay = proj.createVirtualDisplay(
-            "chesscap", dm.widthPixels, dm.heightPixels, dm.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader!!.surface, null, null
-        )
+        imageReader = try { ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 3) } catch (_: Exception) { null } ?: return START_NOT_STICKY
+        virtualDisplay = try {
+            proj.createVirtualDisplay(
+                "chesscap", dm.widthPixels, dm.heightPixels, dm.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                imageReader!!.surface, null, null
+            )
+        } catch (_: Exception) { null }
+        if (virtualDisplay == null) return START_NOT_STICKY
         startForeground(1, buildNotification())
         scope.launch {
             val ir = imageReader!!
@@ -144,7 +147,9 @@ class CaptureService : Service() {
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
         val rowPadding = rowStride - pixelStride * w
-        val bitmap = Bitmap.createBitmap(w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888)
+        val padPx = if (pixelStride > 0) rowPadding / pixelStride else 0
+        val bmpW = (w + padPx).coerceAtLeast(w)
+        val bitmap = Bitmap.createBitmap(bmpW, h, Bitmap.Config.ARGB_8888)
         bitmap.copyPixelsFromBuffer(buffer)
         return Bitmap.createBitmap(bitmap, 0, 0, w, h)
     }

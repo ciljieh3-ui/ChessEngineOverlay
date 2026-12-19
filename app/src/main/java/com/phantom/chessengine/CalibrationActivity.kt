@@ -50,28 +50,30 @@ class CalibrationActivity : AppCompatActivity() {
     }
 
     private fun acquireScreenshot(code: Int, data: Intent) {
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val projection: MediaProjection = mpm.getMediaProjection(code, data)
-        val dm = resources.displayMetrics
-        val reader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, android.graphics.PixelFormat.RGBA_8888, 2)
-        val vd = projection.createVirtualDisplay(
-            "calib", dm.widthPixels, dm.heightPixels, dm.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.surface, null, null
-        )
-        // wait for frame
-        var img: Image? = null
-        for (i in 0 until 20) {
-            img = reader.acquireLatestImage()
-            if (img != null) break
-            Thread.sleep(100)
-        }
-        if (img != null) {
-            screenBmp = imageToBitmap(img!!, dm.widthPixels, dm.heightPixels)
-            img.close()
-        }
-        vd.release()
-        projection.stop()
-        reader.close()
+        try {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val projection: MediaProjection = mpm.getMediaProjection(code, data) ?: run { runOnUiThread { finish() }; return }
+            val dm = resources.displayMetrics
+            val reader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, android.graphics.PixelFormat.RGBA_8888, 2)
+            val vd = projection.createVirtualDisplay(
+                "calib", dm.widthPixels, dm.heightPixels, dm.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.surface, null, null
+            )
+            // wait for frame
+            var img: Image? = null
+            for (i in 0 until 20) {
+                try { img = reader.acquireLatestImage() } catch (_: Exception) { }
+                if (img != null) break
+                Thread.sleep(100)
+            }
+            if (img != null) {
+                screenBmp = imageToBitmap(img!!, dm.widthPixels, dm.heightPixels)
+                img.close()
+            }
+            try { vd.release() } catch (_: Exception) { }
+            try { projection.stop() } catch (_: Exception) { }
+            try { reader.close() } catch (_: Exception) { }
+        } catch (_: Exception) { }
         if (screenBmp == null) { runOnUiThread { finish() }; return }
         runOnUiThread { buildUi() }
     }
@@ -162,7 +164,9 @@ class CalibrationActivity : AppCompatActivity() {
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
         val rowPadding = rowStride - pixelStride * w
-        val bitmap = Bitmap.createBitmap(w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888)
+        val padPx = if (pixelStride > 0) rowPadding / pixelStride else 0
+        val bmpW = (w + padPx).coerceAtLeast(w)
+        val bitmap = Bitmap.createBitmap(bmpW, h, Bitmap.Config.ARGB_8888)
         bitmap.copyPixelsFromBuffer(buffer)
         return Bitmap.createBitmap(bitmap, 0, 0, w, h)
     }
