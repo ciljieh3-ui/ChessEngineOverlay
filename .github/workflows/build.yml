@@ -28,6 +28,11 @@ jobs:
           unzip -q /tmp/gradle.zip -d /tmp
           echo "/tmp/gradle-8.7/bin" >> $GITHUB_PATH
 
+      - name: Fetch piece assets
+        run: |
+          chmod +x scripts/fetch_pieces.sh
+          ./scripts/fetch_pieces.sh
+
       - name: Fetch Stockfish arm64
         run: |
           chmod +x scripts/fetch_stockfish.sh
