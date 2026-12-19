@@ -1,0 +1,40 @@
+plugins { id "com.android.application"; id "kotlin-android" }
+android {
+    namespace "com.phantom.chessengine"
+    compileSdk 34
+    defaultConfig {
+        applicationId "com.phantom.chessengine"
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+        ndk { abiFilters "arm64-v8a" }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+    packaging { jniLibs { useLegacyPackaging = true } }
+    signingConfigs { release { } }
+    buildTypes {
+        debug { signingConfig signingConfigs.debug }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+            if (rootProject.file("keystore.properties").exists()) {
+                def p = new Properties()
+                p.load(new FileInputStream(rootProject.file("keystore.properties")))
+                signingConfigs.release.storeFile = rootProject.file(p['storeFile'])
+                signingConfigs.release.storePassword = p['storePassword']
+                signingConfigs.release.keyAlias = p['keyAlias']
+                signingConfigs.release.keyPassword = p['keyPassword']
+            } else { signingConfig signingConfigs.debug }
+        }
+    }
+}
+dependencies {
+    implementation "androidx.core:core-ktx:1.13.1"
+    implementation "androidx.appcompat:appcompat:1.7.0"
+    implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1"
+}

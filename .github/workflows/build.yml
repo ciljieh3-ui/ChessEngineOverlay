@@ -32,3 +32,15 @@ jobs:
           chmod +x scripts/fetch_stockfish.sh
           ./scripts/fetch_stockfish.sh
 
+      - name: Build debug APK
+        uses: gradle/gradle-build-action@v3
+        with:
+          gradle-version: 8.7
+          build-root-directory: ChessEngineOverlay
+          arguments: assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: ChessEngineOverlay/app/build/outputs/apk/debug/*.apk
