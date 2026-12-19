@@ -47,8 +47,7 @@ class MoveSelector(
         if (streak >= 5) idx = minOf(idx, 3)
         if (tilt) idx = minOf(idx, 2)
 
-        val blundersRecent = prefsSession.getInt("blunders_recent", 0)
-        if (blundersRecent == 0 && Random.nextDouble() < 0.15 && top.size >= 4) {
+        if (Random.nextDouble() < 0.15 && top.size >= 4) {
             idx = 3
         }
         if (idx > top.size - 1) idx = top.size - 1
@@ -85,7 +84,6 @@ class MoveSelector(
             .putInt("games_today", gamesToday)
             .putInt("streak", streak)
             .putBoolean("tilt", tilt)
-        if (won) editor.putInt("blunders_recent", 0)
         editor.apply()
     }
 
