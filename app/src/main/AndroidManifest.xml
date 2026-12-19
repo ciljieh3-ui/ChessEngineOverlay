@@ -24,7 +24,7 @@
         <activity
             android:name=".CalibrationActivity"
             android:exported="false"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+            android:theme="@style/Theme.ChessEngine.Translucent" />
         <service
             android:name=".CaptureService"
             android:foregroundServiceType="mediaProjection"
