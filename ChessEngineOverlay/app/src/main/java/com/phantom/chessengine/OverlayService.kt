@@ -173,7 +173,7 @@ class OverlayService : Service() {
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         val mt = TextView(this).apply {
-            text = "—"
+            text = "\u2014"
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             maxLines = 2
@@ -197,12 +197,14 @@ class OverlayService : Service() {
 
         val btnWb = makeButton("W/B") { sendBroadcast(Intent("com.phantom.chessengine.TOGGLE_SIDE").setPackage(packageName)) }
         val btnFlip = makeButton("FLIP") { sendBroadcast(Intent("com.phantom.chessengine.TOGGLE_FLIP").setPackage(packageName)) }
+        val btnLevel = makeButton("LVL") { sendBroadcast(Intent("com.phantom.chessengine.CYCLE_LEVEL").setPackage(packageName)) }
         val btnX = makeButton("X") {
             stopService(Intent(this@OverlayService, CaptureService::class.java))
             stopSelf()
         }
         row.addView(btnWb)
         row.addView(btnFlip)
+        row.addView(btnLevel)
         row.addView(btnX)
         content.addView(mt)
         content.addView(et)
@@ -216,7 +218,7 @@ class OverlayService : Service() {
 
         // Resize grip at bottom-right corner.
         val grip = TextView(this).apply {
-            text = "◢"
+            text = "\u25E2"
             setTextColor(Color.parseColor("#CCFFFFFF"))
             gravity = Gravity.CENTER
         }
