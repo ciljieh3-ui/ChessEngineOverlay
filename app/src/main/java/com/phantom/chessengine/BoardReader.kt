@@ -15,6 +15,9 @@ import kotlin.math.min
  * - Finds the board area automatically (checkerboard detection).
  * - Recognises pieces by silhouette + brightness matching against bundled
  *   chess.com piece sets. The right piece set is picked automatically.
+ * - [readGrid] returns pieces in physical screen order (row 0 = top row on
+ *   screen). Callers convert that to a FEN-style view with [toView] using the
+ *   board flip state, so orientation and turn logic stay consistent.
  */
 class BoardReader(private val context: Context, private val prefs: SharedPreferences) {
 
@@ -30,6 +33,8 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
         private const val MAX_SCORE = 0.95
         private const val COLOR_WEIGHT = 0.6
 
+        const val START_BOARD = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
+
         private val CODES = listOf(
             "wp" to 'P', "bp" to 'p',
             "wn" to 'N', "bn" to 'n',
@@ -37,6 +42,15 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
             "wr" to 'R', "br" to 'r',
             "wq" to 'Q', "bq" to 'q',
             "wk" to 'K', "bk" to 'k'
+        )
+
+        private val KNIGHT = arrayOf(
+            intArrayOf(1, 2), intArrayOf(1, -2), intArrayOf(-1, 2), intArrayOf(-1, -2),
+            intArrayOf(2, 1), intArrayOf(2, -1), intArrayOf(-2, 1), intArrayOf(-2, -1)
+        )
+        private val KING = arrayOf(
+            intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1),
+            intArrayOf(1, 1), intArrayOf(1, -1), intArrayOf(-1, 1), intArrayOf(-1, -1)
         )
     }
 
@@ -126,9 +140,12 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
             .apply()
     }
 
-    /** Returns the 8-row FEN board part, e.g. "rnbqkbnr/pppppppp/8/.../RNBQKBNR". */
-    fun readBoard(screen: Bitmap, flipped: Boolean, rect: RectF): String {
-        if (sets.isEmpty()) return ""
+    /**
+     * Reads the board at [rect] and returns pieces in physical screen order:
+     * grid[row][col], row 0 = top row on screen, col 0 = left column on screen.
+     */
+    fun readGrid(screen: Bitmap, rect: RectF): Array<CharArray>? {
+        if (sets.isEmpty()) return null
         val l = rect.left.toInt().coerceIn(0, screen.width - 2)
         val t = rect.top.toInt().coerceIn(0, screen.height - 2)
         val r = rect.right.toInt().coerceIn(l + 2, screen.width)
@@ -150,7 +167,7 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
             setName = pickSet(cells)
             currentSet = setName
         }
-        val tpls = sets[setName] ?: return ""
+        val tpls = sets[setName] ?: return null
         val grid = Array(8) { CharArray(8) { '.' } }
         for (sr in 0 until 8) {
             for (sc in 0 until 8) {
@@ -160,14 +177,29 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
                 if (score < MAX_SCORE) grid[sr][sc] = ch
             }
         }
-        val out = ArrayList<String>(8)
-        for (orow in 0 until 8) {
-            val sr = if (flipped) 7 - orow else orow
-            val sb = StringBuilder()
+        return grid
+    }
+
+    /** Converts the physical grid to FEN order (row 0 = rank 8, col 0 = file a). */
+    fun toView(grid: Array<CharArray>, flipped: Boolean): Array<CharArray> {
+        val out = Array(8) { CharArray(8) }
+        for (r in 0 until 8) {
+            for (c in 0 until 8) {
+                val sr = if (flipped) 7 - r else r
+                val sc = if (flipped) 7 - c else c
+                out[r][c] = grid[sr][sc]
+            }
+        }
+        return out
+    }
+
+    fun boardString(view: Array<CharArray>): String {
+        val sb = StringBuilder()
+        for (r in 0 until 8) {
+            if (r > 0) sb.append('/')
             var empty = 0
-            for (ocol in 0 until 8) {
-                val sc = if (flipped) 7 - ocol else ocol
-                val ch = grid[sr][sc]
+            for (c in 0 until 8) {
+                val ch = view[r][c]
                 if (ch == '.') {
                     empty++
                 } else {
@@ -176,9 +208,190 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
                 }
             }
             if (empty > 0) sb.append(empty)
-            out.add(sb.toString())
         }
-        return out.joinToString("/")
+        return sb.toString()
+    }
+
+    fun isStartPosition(view: Array<CharArray>): Boolean =
+        boardString(view) == START_BOARD
+
+    fun sameView(a: Array<CharArray>, b: Array<CharArray>): Boolean {
+        for (r in 0 until 8) {
+            for (c in 0 until 8) {
+                if (a[r][c] != b[r][c]) return false
+            }
+        }
+        return true
+    }
+
+    /** Basic sanity: one king each, max 16 pieces each, no pawn on rank 1 or 8. */
+    fun isPlausible(view: Array<CharArray>): Boolean {
+        var wk = 0
+        var bk = 0
+        var wc = 0
+        var bc = 0
+        for (r in 0 until 8) {
+            for (c in 0 until 8) {
+                val ch = view[r][c]
+                if (ch == '.') continue
+                if (ch.isUpperCase()) wc++ else bc++
+                if (ch == 'K') wk++
+                if (ch == 'k') bk++
+                if ((ch == 'P' || ch == 'p') && (r == 0 || r == 7)) return false
+            }
+        }
+        return wk == 1 && bk == 1 && wc <= 16 && bc <= 16
+    }
+
+    /**
+     * Looks at the two outer ranks on screen.
+     * Returns false when white pieces sit at the bottom (normal board),
+     * true when black pieces sit at the bottom (flipped board), null when unsure.
+     */
+    fun detectFlipped(grid: Array<CharArray>): Boolean? {
+        var whiteTop = 0
+        var blackTop = 0
+        var whiteBottom = 0
+        var blackBottom = 0
+        for (c in 0 until 8) {
+            for (r in 0..1) {
+                val ch = grid[r][c]
+                if (ch == '.') continue
+                if (ch.isUpperCase()) whiteTop++ else blackTop++
+            }
+            for (r in 6..7) {
+                val ch = grid[r][c]
+                if (ch == '.') continue
+                if (ch.isUpperCase()) whiteBottom++ else blackBottom++
+            }
+        }
+        val normal = whiteBottom + blackTop
+        val flipped = blackBottom + whiteTop
+        if (normal >= 12 && normal - flipped >= 8) return false
+        if (flipped >= 12 && flipped - normal >= 8) return true
+        return null
+    }
+
+    /**
+     * Infers which colour made the move from [prev] to [cur].
+     * Returns 'w', 'b', or null when the change is not a clear single move.
+     */
+    fun inferMover(prev: Array<CharArray>, cur: Array<CharArray>): Char? {
+        var changed = 0
+        var appearedWhite = 0
+        var appearedBlack = 0
+        for (r in 0 until 8) {
+            for (c in 0 until 8) {
+                val a = prev[r][c]
+                val b = cur[r][c]
+                if (a == b) continue
+                changed++
+                if (b != '.') {
+                    if (b.isUpperCase()) appearedWhite++ else appearedBlack++
+                }
+            }
+        }
+        if (changed !in 1..5) return null
+        if (appearedWhite > 0 && appearedBlack == 0) return 'w'
+        if (appearedBlack > 0 && appearedWhite == 0) return 'b'
+        return null
+    }
+
+    /** Returns the colour of the king that is currently attacked, or null. */
+    fun checkSide(view: Array<CharArray>): Char? {
+        val inCheck = BooleanArray(2)
+        for (r in 0 until 8) {
+            for (c in 0 until 8) {
+                val ch = view[r][c]
+                if (ch == 'K') inCheck[0] = attacked(view, r, c, true)
+                if (ch == 'k') inCheck[1] = attacked(view, r, c, false)
+            }
+        }
+        // Both kings in check is impossible; report nothing so the caller keeps its guess.
+        if (inCheck[0] && inCheck[1]) return null
+        if (inCheck[0]) return 'w'
+        if (inCheck[1]) return 'b'
+        return null
+    }
+
+    private fun attacked(view: Array<CharArray>, kr: Int, kc: Int, whiteKing: Boolean): Boolean {
+        // Pawns. White pawns move toward decreasing rows, black pawns toward increasing rows.
+        if (whiteKing) {
+            for (dc in intArrayOf(-1, 1)) {
+                val r = kr - 1
+                val c = kc + dc
+                if (r in 0..7 && c in 0..7 && view[r][c] == 'p') return true
+            }
+        } else {
+            for (dc in intArrayOf(-1, 1)) {
+                val r = kr + 1
+                val c = kc + dc
+                if (r in 0..7 && c in 0..7 && view[r][c] == 'P') return true
+            }
+        }
+        // Knights.
+        val knight = if (whiteKing) 'n' else 'N'
+        for (d in KNIGHT) {
+            val r = kr + d[0]
+            val c = kc + d[1]
+            if (r in 0..7 && c in 0..7 && view[r][c] == knight) return true
+        }
+        // King.
+        val king = if (whiteKing) 'k' else 'K'
+        for (d in KING) {
+            val r = kr + d[0]
+            val c = kc + d[1]
+            if (r in 0..7 && c in 0..7 && view[r][c] == king) return true
+        }
+        // Sliding pieces.
+        val rook = if (whiteKing) 'k' else 'K'
+        val bishop = if (whiteKing) 'b' else 'B'
+        val queen = if (whiteKing) 'q' else 'Q'
+        val rookPiece = if (whiteKing) 'r' else 'R'
+        val ortho = arrayOf(intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1))
+        val diag = arrayOf(intArrayOf(1, 1), intArrayOf(1, -1), intArrayOf(-1, 1), intArrayOf(-1, -1))
+        for (d in ortho) {
+            var r = kr + d[0]
+            var c = kc + d[1]
+            while (r in 0..7 && c in 0..7) {
+                val ch = view[r][c]
+                if (ch != '.') {
+                    if (ch == rookPiece || ch == queen) return true
+                    break
+                }
+                r += d[0]
+                c += d[1]
+            }
+        }
+        for (d in diag) {
+            var r = kr + d[0]
+            var c = kc + d[1]
+            while (r in 0..7 && c in 0..7) {
+                val ch = view[r][c]
+                if (ch != '.') {
+                    if (ch == bishop || ch == queen) return true
+                    break
+                }
+                r += d[0]
+                c += d[1]
+            }
+        }
+        return false
+    }
+
+    fun buildFen(view: Array<CharArray>, sideToMove: Char): String {
+        val board = boardString(view)
+        val castling = castlingRights(view)
+        return "$board $sideToMove $castling - 0 1"
+    }
+
+    private fun castlingRights(view: Array<CharArray>): String {
+        val sb = StringBuilder()
+        if (view[7][4] == 'K' && view[7][7] == 'R') sb.append('K')
+        if (view[7][4] == 'K' && view[7][0] == 'R') sb.append('Q')
+        if (view[0][4] == 'k' && view[0][7] == 'r') sb.append('k')
+        if (view[0][4] == 'k' && view[0][0] == 'r') sb.append('q')
+        if (sb.isEmpty()) return "-" else return sb.toString()
     }
 
     private fun pickSet(cells: Array<Array<Cell?>>): String {
@@ -314,7 +527,7 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
             for (j in i + 1 until top.size) {
                 val qa = top[i]
                 val qb = top[j]
-                for (k in q.indices) mask[k] = close(q[k], qa) || close(q[k], qb)
+                for (k in q.indices) mask[k] = close(quant(q[k]), qa) || close(quant(q[k]), qb)
                 val cols = IntArray(sw)
                 val rows = IntArray(sh)
                 for (y in 0 until sh) {
@@ -404,51 +617,5 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
             }
         }
         return max(goodA, goodB) >= 56
-    }
-
-    fun buildFen(board: String, sideToMove: Char): String {
-        val castling = castlingRights(board)
-        return "$board $sideToMove $castling - 0 1"
-    }
-
-    fun isValidBoard(board: String): Boolean {
-        if (sets.isEmpty()) return false
-        val rows = board.split("/")
-        if (rows.size != 8) return false
-        var wk = 0
-        var bk = 0
-        for (row in rows) {
-            val expanded = expandRow(row) ?: return false
-            for (c in expanded) {
-                if (c == 'K') wk++
-                if (c == 'k') bk++
-            }
-        }
-        return wk == 1 && bk == 1
-    }
-
-    private fun expandRow(row: String): String? {
-        val sb = StringBuilder()
-        for (c in row) {
-            when {
-                c.isDigit() -> repeat(c - '0') { sb.append('.') }
-                c in "pnbrqkPNBRQK" -> sb.append(c)
-                else -> return null
-            }
-        }
-        return if (sb.length == 8) sb.toString() else null
-    }
-
-    private fun castlingRights(board: String): String {
-        val rows = board.split("/")
-        if (rows.size != 8) return "-"
-        val rank8 = expandRow(rows[0]) ?: return "-"
-        val rank1 = expandRow(rows[7]) ?: return "-"
-        val sb = StringBuilder()
-        if (rank1[4] == 'K' && rank1[7] == 'R') sb.append('K')
-        if (rank1[4] == 'K' && rank1[0] == 'R') sb.append('Q')
-        if (rank8[4] == 'k' && rank8[7] == 'r') sb.append('k')
-        if (rank8[4] == 'k' && rank8[0] == 'r') sb.append('q')
-        return if (sb.isEmpty()) "-" else sb.toString()
     }
 }
