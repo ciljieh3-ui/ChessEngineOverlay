@@ -378,6 +378,56 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
         return false
     }
 
+    /**
+     * Describes one move from [prev] to [cur] by [mover] in short notation:
+     * "e2e4", "g1f3", "d5xe6", "e7e8=Q" or "O-O".
+     * Returns null when the change is not one simple move.
+     */
+    fun describeMove(prev: Array<CharArray>, cur: Array<CharArray>, mover: Char): String? {
+        val white = mover == 'w'
+        fun own(ch: Char) = ch != '.' && ch.isUpperCase() == white
+        val home = if (white) 7 else 0
+        val k = if (white) 'K' else 'k'
+        val rk = if (white) 'R' else 'r'
+        if (prev[home][4] == k && prev[home][7] == rk && cur[home][6] == k && cur[home][5] == rk) return "O-O"
+        if (prev[home][4] == k && prev[home][0] == rk && cur[home][2] == k && cur[home][3] == rk) return "O-O-O"
+        var fr = -1
+        var fc = -1
+        var tr = -1
+        var tc = -1
+        var fromN = 0
+        var toN = 0
+        for (r in 0 until 8) {
+            for (c in 0 until 8) {
+                val a = prev[r][c]
+                val b = cur[r][c]
+                if (a == b) continue
+                if (own(a) && b == '.') {
+                    fr = r; fc = c; fromN++
+                }
+                if (own(b)) {
+                    tr = r; tc = c; toN++
+                }
+            }
+        }
+        if (fromN != 1 || toN != 1) return null
+        val piece = prev[fr][fc]
+        val isPawn = piece == 'P' || piece == 'p'
+        val target = prev[tr][tc]
+        val enPassant = isPawn && fc != tc && target == '.'
+        val capture = target != '.' || enPassant
+        val sb = StringBuilder()
+        if (!isPawn) sb.append(piece.uppercaseChar())
+        sb.append('a' + fc).append('8' - fr)
+        if (capture) sb.append('x')
+        sb.append('a' + tc).append('8' - tr)
+        val placed = cur[tr][tc]
+        if (isPawn && placed != '.' && placed.uppercaseChar() != 'P') {
+            sb.append('=').append(placed.uppercaseChar())
+        }
+        return sb.toString()
+    }
+
     fun buildFen(view: Array<CharArray>, sideToMove: Char): String {
         val board = boardString(view)
         val castling = castlingRights(view)
