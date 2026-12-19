@@ -162,7 +162,7 @@ class CalibrationActivity : AppCompatActivity() {
         val rect = RectF(xs.min(), ys.min(), xs.max(), ys.max())
         if (rect.width() < 10f || rect.height() < 10f) return
         BoardReader(this, cfg).saveBoardRect(rect)
-        cfg.edit().putBoolean("board_flip", false).putString("side_to_move", "w").apply()
+        cfg.edit().putBoolean("board_flip", false).putBoolean("flip_manual", false).putString("side_to_move", "w").apply()
         finish()
     }
 }
