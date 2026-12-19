@@ -4,12 +4,13 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.BroadcastReceiver
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.Point
 import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -20,7 +21,9 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -30,25 +33,55 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class CaptureService : Service() {
     companion object {
         const val ACTION_CALIB_DONE = "com.phantom.chessengine.CALIB_DONE"
         const val CALIB_FILE = "calib_screen.png"
+        private const val ACTION_TOGGLE_SIDE = "com.phantom.chessengine.TOGGLE_SIDE"
+        private const val ACTION_TOGGLE_FLIP = "com.phantom.chessengine.TOGGLE_FLIP"
+        private const val HIDE_MS = 55L
+        private const val POLL_MS = 220L
+        private const val DIFF_SAMPLES = 80
+        private const val DIFF_THRESHOLD = 26
     }
+
+    private data class ScreenInfo(val w: Int, val h: Int, val rotation: Int, val dpi: Int)
 
     private var projection: MediaProjection? = null
     private var imageReader: ImageReader? = null
     private var virtualDisplay: VirtualDisplay? = null
+    private var capW = 0
+    private var capH = 0
+    private var capRotation = 0
+    private var capDpi = 0
     private val job = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.Default + job)
     private lateinit var reader: BoardReader
     private lateinit var engine: EngineBridge
+    @Volatile private var engineReady = false
     private var sideToMove: Char = 'w'
     private var flipped: Boolean = false
+    private var flipManual: Boolean = false
+    private var playerColor: Char = 'w'
     private val cfgPrefs by lazy { getSharedPreferences("cfg", Context.MODE_PRIVATE) }
-    private val sessionPrefs by lazy { getSharedPreferences("session", Context.MODE_PRIVATE) }
+
+    @Volatile private var toggleSideRequested = false
+    @Volatile private var flipRequested = false
+    @Volatile private var reevaluate = false
+
+    // Board tracking state, owned by the capture loop.
+    private var activeRect: RectF? = null
+    private var lastPhysical: Array<CharArray>? = null
+    private var lastView: Array<CharArray>? = null
+    private var baseline: IntArray? = null
+    private var resyncNeeded = true
+    private var pendingView: Array<CharArray>? = null
+    private var pendingCheck = false
+    private var lastPanelMain = ""
+    private var lastPanelEval = ""
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -59,21 +92,11 @@ class CaptureService : Service() {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                "com.phantom.chessengine.TOGGLE_SIDE" -> {
-                    sideToMove = if (sideToMove == 'w') 'b' else 'w'
-                    cfgPrefs.edit().putString("side_to_move", sideToMove.toString()).apply()
-                    forceReanalyze = true
-                }
-                "com.phantom.chessengine.TOGGLE_FLIP" -> {
-                    flipped = !flipped
-                    cfgPrefs.edit().putBoolean("board_flip", flipped).apply()
-                    forceReanalyze = true
-                }
+                ACTION_TOGGLE_SIDE -> toggleSideRequested = true
+                ACTION_TOGGLE_FLIP -> flipRequested = true
             }
         }
     }
-
-    @Volatile private var forceReanalyze = false
 
     override fun onCreate() {
         super.onCreate()
@@ -81,11 +104,13 @@ class CaptureService : Service() {
         engine = EngineBridge(this)
         sideToMove = cfgPrefs.getString("side_to_move", "w")?.firstOrNull() ?: 'w'
         flipped = cfgPrefs.getBoolean("board_flip", false)
+        flipManual = cfgPrefs.getBoolean("flip_manual", false)
+        playerColor = if (flipped) 'b' else 'w'
         val filter = IntentFilter().apply {
-            addAction("com.phantom.chessengine.TOGGLE_SIDE")
-            addAction("com.phantom.chessengine.TOGGLE_FLIP")
+            addAction(ACTION_TOGGLE_SIDE)
+            addAction(ACTION_TOGGLE_FLIP)
         }
-        registerReceiver(receiver, filter)
+        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -112,52 +137,82 @@ class CaptureService : Service() {
         projection = proj
         // Android 14+ requires a callback before createVirtualDisplay.
         try { proj.registerCallback(projectionCallback, Handler(Looper.getMainLooper())) } catch (_: Exception) { }
-        val dm = resources.displayMetrics
-        val ir = try {
-            ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 3)
-        } catch (_: Exception) { null }
-        if (ir == null) {
+        if (!openCapture(currentScreen())) {
             stopSelf()
             return START_NOT_STICKY
         }
-        imageReader = ir
-        val vd = try {
-            proj.createVirtualDisplay(
-                "chesscap", dm.widthPixels, dm.heightPixels, dm.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                ir.surface, null, null
-            )
-        } catch (_: Exception) { null }
-        if (vd == null) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        virtualDisplay = vd
         if (calibrate) {
-            scope.launch { captureForCalibration(ir, dm.widthPixels, dm.heightPixels) }
+            scope.launch { captureForCalibration() }
         } else {
             scope.launch {
-                try { engine.start() } catch (_: Exception) { }
-                captureLoop(ir, dm.widthPixels, dm.heightPixels)
+                engineReady = try { engine.start(); true } catch (_: Exception) { false }
+                captureLoop()
             }
         }
         return START_NOT_STICKY
     }
 
-    private suspend fun captureForCalibration(ir: ImageReader, w: Int, h: Int) {
+    private fun currentScreen(): ScreenInfo {
+        val dm = getSystemService(DisplayManager::class.java)
+        val d = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+        val p = Point()
+        @Suppress("DEPRECATION")
+        d.getRealSize(p)
+        return ScreenInfo(p.x, p.y, d.rotation, resources.displayMetrics.densityDpi)
+    }
+
+    private fun openCapture(scr: ScreenInfo): Boolean {
+        closeCapture()
+        val proj = projection ?: return false
+        val ir = try {
+            ImageReader.newInstance(scr.w, scr.h, PixelFormat.RGBA_8888, 3)
+        } catch (_: Exception) {
+            null
+        }
+        if (ir == null) return false
+        val vd = try {
+            proj.createVirtualDisplay(
+                "chesscap", scr.w, scr.h, scr.dpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                ir.surface, null, null
+            )
+        } catch (_: Exception) {
+            null
+        }
+        if (vd == null) {
+            try { ir.close() } catch (_: Exception) { }
+            return false
+        }
+        imageReader = ir
+        virtualDisplay = vd
+        capW = scr.w
+        capH = scr.h
+        capRotation = scr.rotation
+        capDpi = scr.dpi
+        return true
+    }
+
+    private fun closeCapture() {
+        try { virtualDisplay?.release() } catch (_: Exception) { }
+        try { imageReader?.close() } catch (_: Exception) { }
+        virtualDisplay = null
+        imageReader = null
+    }
+
+    private suspend fun captureForCalibration() {
         var bmp: Bitmap? = null
         for (i in 0 until 30) {
-            try {
-                val img = ir.acquireLatestImage()
-                if (img != null) {
-                    try {
-                        bmp = imageToBitmap(img, w, h)
-                    } finally {
-                        try { img.close() } catch (_: Exception) { }
-                    }
-                    if (bmp != null) break
+            val img = try { imageReader?.acquireLatestImage() } catch (_: Exception) { null }
+            if (img != null) {
+                try {
+                    bmp = imageToBitmap(img, capW, capH)
+                } catch (_: Exception) {
+                    bmp = null
+                } finally {
+                    try { img.close() } catch (_: Exception) { }
                 }
-            } catch (_: Exception) { }
+                if (bmp != null) break
+            }
             delay(100)
         }
         if (bmp != null) {
@@ -166,108 +221,404 @@ class CaptureService : Service() {
                     bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
                 }
             } catch (_: Exception) { }
+            try { bmp.recycle() } catch (_: Exception) { }
         }
         sendBroadcast(Intent(ACTION_CALIB_DONE).setPackage(packageName))
         stopSelf()
     }
 
-    private suspend fun captureLoop(ir: ImageReader, w: Int, h: Int) {
-        var lastBoard = ""
-        var lastFen = ""
-        var activeRect: RectF? = null
+    private suspend fun captureLoop() {
+        var missCount = 0
+        var lastDetectAt = 0L
+
         while (scope.isActive) {
             try {
-                // Hide our own overlay so the capture shows only the game app.
-                OverlayService.setVisible(false)
-                delay(70)
-                val img = ir.acquireLatestImage()
-                OverlayService.setVisible(true)
-                if (img != null) {
-                    val bmp = try {
-                        imageToBitmap(img, w, h)
-                    } finally {
-                        try { img.close() } catch (_: Exception) { }
+                // Follow device rotation / display size changes.
+                val scr = currentScreen()
+                if (scr.w != capW || scr.h != capH || scr.rotation != capRotation) {
+                    if (!openCapture(scr)) {
+                        delay(300)
+                        continue
                     }
-                    try {
-                        var board = ""
-                        // 1) Reuse the last board area while it still gives a valid board.
-                        activeRect?.let { rect ->
-                            board = safeRead(bmp, rect)
-                            if (!reader.isValidBoard(board)) board = ""
+                    activeRect = null
+                    lastPhysical = null
+                    lastView = null
+                    baseline = null
+                    pendingView = null
+                    pendingCheck = false
+                    resyncNeeded = true
+                    missCount = 0
+                    lastPanelMain = ""
+                    lastPanelEval = ""
+                    OverlayService.clearArrow()
+                }
+                if (imageReader == null) {
+                    delay(300)
+                    continue
+                }
+                val ir = imageReader!!
+
+                // Panel buttons.
+                if (toggleSideRequested) {
+                    toggleSideRequested = false
+                    sideToMove = if (sideToMove == 'w') 'b' else 'w'
+                    cfgPrefs.edit().putString("side_to_move", sideToMove.toString()).apply()
+                    reevaluate = true
+                }
+                if (flipRequested) {
+                    flipRequested = false
+                    flipped = !flipped
+                    flipManual = true
+                    playerColor = if (flipped) 'b' else 'w'
+                    cfgPrefs.edit().putBoolean("board_flip", flipped).putBoolean("flip_manual", true).apply()
+                    lastView = lastPhysical?.let { reader.toView(it, flipped) }
+                    reevaluate = true
+                }
+                if (reevaluate) {
+                    reevaluate = false
+                    val lv = lastView
+                    val ar = activeRect
+                    if (lv != null && ar != null) showForTurn(lv, ar)
+                    baseline = null
+                    resyncNeeded = true
+                    delay(POLL_MS)
+                    continue
+                }
+
+                val rect = activeRect
+                if (rect == null) {
+                    // Find the board. Done rarely so the overlay does not blink while searching.
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastDetectAt >= 700L) {
+                        lastDetectAt = now
+                        val bmp = grabClean(ir, hidePanel = true)
+                        if (bmp != null) {
+                            try {
+                                reader.resetSet()
+                                val found = reader.detectBoard(bmp)
+                                if (found != null) {
+                                    val grid = reader.readGrid(bmp, found)
+                                    if (grid != null) {
+                                        applyAutoFlip(grid)
+                                        val view = reader.toView(grid, flipped)
+                                        if (reader.isPlausible(view)) {
+                                            activeRect = found
+                                            lastPhysical = grid
+                                            lastView = view
+                                            missCount = 0
+                                            handleFirstBoard(view, found)
+                                            baseline = null
+                                            resyncNeeded = true
+                                            delay(POLL_MS)
+                                            continue
+                                        }
+                                    }
+                                    reader.resetSet()
+                                }
+                            } finally {
+                                try { bmp.recycle() } catch (_: Exception) { }
+                            }
+                            if (activeRect == null) missCount++
                         }
-                        // 2) Auto-detect the board area.
-                        if (board.isEmpty()) {
-                            reader.resetSet()
-                            val auto = reader.detectBoard(bmp)
-                            if (auto != null) {
-                                board = safeRead(bmp, auto)
-                                if (reader.isValidBoard(board)) {
-                                    activeRect = auto
+                    }
+                    if (activeRect == null) {
+                        if (missCount >= 2) setPanel("Mencari papan...", "")
+                        delay(120)
+                        continue
+                    }
+                }
+
+                val board = activeRect!!
+                val hidePanel = panelOverlaps(board)
+
+                if (resyncNeeded) {
+                    // Take a fresh visible-overlay reference frame after the arrow/panel settled.
+                    delay(140)
+                    val bmp = grabVisible(ir)
+                    if (bmp != null) {
+                        baseline = signature(bmp, board)
+                        try { bmp.recycle() } catch (_: Exception) { }
+                    }
+                    resyncNeeded = false
+                    delay(POLL_MS)
+                    continue
+                }
+
+                if (pendingCheck) {
+                    // Verify an ambiguous board with one more clean read.
+                    pendingCheck = false
+                    val expected = pendingView
+                    val bmp = grabClean(ir, hidePanel)
+                    if (bmp != null) {
+                        try {
+                            val grid = reader.readGrid(bmp, board)
+                            if (grid != null) {
+                                applyAutoFlip(grid)
+                                val view = reader.toView(grid, flipped)
+                                if (reader.isPlausible(view)) {
+                                    applyNewView(grid, view, board, expected)
                                 } else {
-                                    board = ""
-                                    activeRect = null
+                                    reader.resetSet()
+                                    pendingView = null
                                 }
+                            } else {
+                                reader.resetSet()
+                                pendingView = null
+                            }
+                        } finally {
+                            try { bmp.recycle() } catch (_: Exception) { }
+                        }
+                    } else {
+                        pendingView = null
+                    }
+                    baseline = null
+                    resyncNeeded = true
+                    delay(POLL_MS)
+                    continue
+                }
+
+                // Poll with the overlay visible: the arrow and panel are static, so any
+                // pixel change inside the board area means the game screen changed.
+                val bmp = grabVisible(ir)
+                if (bmp != null) {
+                    val sig = signature(bmp, board)
+                    try { bmp.recycle() } catch (_: Exception) { }
+                    if (sig != null) {
+                        val base = baseline
+                        if (base == null) {
+                            baseline = sig
+                            delay(POLL_MS)
+                            continue
+                        }
+                        if (signatureDiff(base, sig) <= DIFF_THRESHOLD) {
+                            baseline = sig
+                            delay(POLL_MS)
+                            continue
+                        }
+                        // Change seen: let the move animation finish, hide briefly, read clean.
+                        val clean = grabClean(ir, hidePanel, settleMs = 180L)
+                        if (clean != null) {
+                            try {
+                                val grid = reader.readGrid(clean, board)
+                                if (grid != null) {
+                                    applyAutoFlip(grid)
+                                    val view = reader.toView(grid, flipped)
+                                    if (reader.isPlausible(view)) {
+                                        applyNewView(grid, view, board, null)
+                                    } else {
+                                        reader.resetSet()
+                                    }
+                                } else {
+                                    reader.resetSet()
+                                }
+                            } finally {
+                                try { clean.recycle() } catch (_: Exception) { }
                             }
                         }
-                        // 3) Manual calibration as fallback.
-                        if (board.isEmpty()) {
-                            val manual = reader.boardRect()
-                            if (manual != null) {
-                                board = safeRead(bmp, manual)
-                                if (reader.isValidBoard(board)) activeRect = manual else board = ""
-                            }
-                        }
-                        if (board.isEmpty()) {
-                            lastBoard = ""
-                            lastFen = ""
-                            OverlayService.clearArrow()
-                            OverlayService.update("Papan tidak ditemukan")
-                        } else {
-                            if (forceReanalyze) {
-                                forceReanalyze = false
-                                lastBoard = ""
-                            }
-                            if (board != lastBoard) {
-                                val prev = lastBoard
-                                lastBoard = board
-                                if (prev.isNotEmpty() && reader.isValidBoard(prev)) {
-                                    // Board changed: the side to move switched.
-                                    sideToMove = if (sideToMove == 'w') 'b' else 'w'
-                                    cfgPrefs.edit().putString("side_to_move", sideToMove.toString()).apply()
-                                }
-                                val fen = reader.buildFen(board, sideToMove)
-                                if (fen != lastFen) {
-                                    lastFen = fen
-                                    analyzeAndShow(fen, activeRect)
-                                }
-                            }
-                        }
-                    } catch (_: Exception) {
-                    } finally {
-                        bmp.recycle()
+                        baseline = null
+                        resyncNeeded = true
                     }
                 }
             } catch (_: Exception) {
-                OverlayService.setVisible(true)
+                try { OverlayService.setCaptureHidden(false, true) } catch (_: Exception) { }
             }
-            delay(400)
+            delay(POLL_MS)
         }
     }
 
-    private fun safeRead(bmp: Bitmap, rect: RectF): String {
-        return try { reader.readBoard(bmp, flipped, rect) } catch (_: Exception) { "" }
+    /** Updates the flip flag from the home-rank pattern unless the user set it manually. */
+    private fun applyAutoFlip(grid: Array<CharArray>) {
+        if (flipManual) return
+        val auto = reader.detectFlipped(grid) ?: return
+        if (auto != flipped) {
+            flipped = auto
+            playerColor = if (flipped) 'b' else 'w'
+            cfgPrefs.edit().putBoolean("board_flip", flipped).apply()
+        }
     }
 
-    private fun analyzeAndShow(fen: String, rect: RectF?) {
-        val lines = engine.analyze(fen, 1, 1200)
-        val best = lines.firstOrNull() ?: return
+    private fun handleFirstBoard(view: Array<CharArray>, rect: RectF) {
+        val saved = cfgPrefs.getString("side_to_move", null)?.firstOrNull()
+        val check = reader.checkSide(view)
+        sideToMove = when {
+            reader.isStartPosition(view) -> 'w'
+            check != null -> check
+            saved == 'w' || saved == 'b' -> saved
+            else -> playerColor
+        }
+        cfgPrefs.edit().putString("side_to_move", sideToMove.toString()).apply()
+        showForTurn(view, rect)
+    }
+
+    private fun applyNewView(grid: Array<CharArray>, view: Array<CharArray>, rect: RectF, expected: Array<CharArray>?) {
+        if (expected != null && !reader.sameView(expected, view)) {
+            // Board changed again while verifying; verify the new position instead.
+            pendingView = view
+            pendingCheck = true
+            lastPhysical = grid
+            return
+        }
+        val prev = lastView
+        if (prev == null) {
+            lastPhysical = grid
+            lastView = view
+            handleFirstBoard(view, rect)
+            return
+        }
+        if (reader.sameView(prev, view)) {
+            lastPhysical = grid
+            return
+        }
+        if (reader.isStartPosition(view)) {
+            sideToMove = 'w'
+            cfgPrefs.edit().putString("side_to_move", "w").apply()
+            lastPhysical = grid
+            lastView = view
+            pendingView = null
+            showForTurn(view, rect)
+            return
+        }
+        val mover = reader.inferMover(prev, view)
+        if (mover != null) {
+            val newSide = if (mover == 'w') 'b' else 'w'
+            val check = reader.checkSide(view)
+            if (check != null && check != newSide) {
+                // Contradiction: do not trust a single noisy read.
+                pendingView = view
+                pendingCheck = true
+                lastPhysical = grid
+                return
+            }
+            sideToMove = newSide
+            cfgPrefs.edit().putString("side_to_move", sideToMove.toString()).apply()
+            lastPhysical = grid
+            lastView = view
+            pendingView = null
+            showForTurn(view, rect)
+            return
+        }
+        if (expected != null) {
+            // Confirmed ambiguous change (undo, new game, fast two-move sequence).
+            val check = reader.checkSide(view)
+            if (check != null) {
+                sideToMove = check
+                cfgPrefs.edit().putString("side_to_move", sideToMove.toString()).apply()
+            }
+            lastPhysical = grid
+            lastView = view
+            pendingView = null
+            showForTurn(view, rect)
+            return
+        }
+        // Ambiguous change: confirm with one more clean read before touching the arrow.
+        pendingView = view
+        pendingCheck = true
+        lastPhysical = grid
+    }
+
+    private fun showForTurn(view: Array<CharArray>, rect: RectF) {
+        if (sideToMove != playerColor) {
+            OverlayService.clearArrow()
+            setPanel("Menunggu lawan...", "")
+            return
+        }
+        if (!engineReady) {
+            OverlayService.clearArrow()
+            setPanel("Mesin belum siap", "")
+            return
+        }
+        val fen = reader.buildFen(view, sideToMove)
+        val best = try { engine.analyze(fen, 1, 1000).firstOrNull() } catch (_: Exception) { null }
+        if (best == null) {
+            OverlayService.clearArrow()
+            setPanel("Tidak ada langkah", "")
+            return
+        }
         val label = formatEval(best)
         val from = squareIndex(best.move, 0)
         val to = squareIndex(best.move, 2)
-        if (from >= 0 && to >= 0 && rect != null) {
+        if (from >= 0 && to >= 0) {
             OverlayService.setArrow(from, to, label, rect, flipped)
+        } else {
+            OverlayService.clearArrow()
         }
-        OverlayService.update("${best.move}   $label")
+        setPanel(best.move, label)
+    }
+
+    private fun setPanel(main: String, eval: String = "") {
+        if (main == lastPanelMain && eval == lastPanelEval) return
+        lastPanelMain = main
+        lastPanelEval = eval
+        OverlayService.update(main, eval)
+    }
+
+    private fun panelOverlaps(rect: RectF): Boolean {
+        val pr = OverlayService.panelRect() ?: return true
+        return RectF.intersects(pr, rect)
+    }
+
+    private fun grabVisible(ir: ImageReader): Bitmap? {
+        val img = try { ir.acquireLatestImage() } catch (_: Exception) { null } ?: return null
+        return try {
+            imageToBitmap(img, capW, capH)
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { img.close() } catch (_: Exception) { }
+        }
+    }
+
+    /** Hides the overlay for a few frames and returns a capture without it. */
+    private suspend fun grabClean(ir: ImageReader, hidePanel: Boolean, settleMs: Long = 0L): Bitmap? {
+        if (settleMs > 0) delay(settleMs)
+        OverlayService.setCaptureHidden(true, hidePanel)
+        delay(HIDE_MS)
+        val img = try { ir.acquireLatestImage() } catch (_: Exception) { null }
+        val bmp = if (img != null) {
+            try {
+                imageToBitmap(img, capW, capH)
+            } catch (_: Exception) {
+                null
+            } finally {
+                try { img.close() } catch (_: Exception) { }
+            }
+        } else null
+        OverlayService.setCaptureHidden(false, hidePanel)
+        return bmp
+    }
+
+    /** Small colour sample grid of the board area, used to spot screen changes cheaply. */
+    private fun signature(bmp: Bitmap, rect: RectF): IntArray? {
+        val l = rect.left.toInt().coerceIn(0, bmp.width - 2)
+        val t = rect.top.toInt().coerceIn(0, bmp.height - 2)
+        val r = rect.right.toInt().coerceIn(l + 2, bmp.width)
+        val b = rect.bottom.toInt().coerceIn(t + 2, bmp.height)
+        val bw = r - l
+        val bh = b - t
+        if (bw <= 0 || bh <= 0) return null
+        val out = IntArray(DIFF_SAMPLES * DIFF_SAMPLES)
+        for (j in 0 until DIFF_SAMPLES) {
+            val y = t + ((j * 2 + 1) * bh) / (DIFF_SAMPLES * 2)
+            for (i in 0 until DIFF_SAMPLES) {
+                val x = l + ((i * 2 + 1) * bw) / (DIFF_SAMPLES * 2)
+                out[j * DIFF_SAMPLES + i] = bmp.getPixel(x, y)
+            }
+        }
+        return out
+    }
+
+    private fun signatureDiff(a: IntArray, b: IntArray): Int {
+        if (a.size != b.size) return Int.MAX_VALUE
+        var n = 0
+        for (k in a.indices) {
+            val p = a[k]
+            val q = b[k]
+            val dr = abs(((p shr 16) and 0xFF) - ((q shr 16) and 0xFF))
+            val dg = abs(((p shr 8) and 0xFF) - ((q shr 8) and 0xFF))
+            val db = abs((p and 0xFF) - (q and 0xFF))
+            if (dr > 40 || dg > 40 || db > 40) n++
+        }
+        return n
     }
 
     private fun formatEval(line: EngineBridge.Line): String {
@@ -275,7 +626,7 @@ class CaptureService : Service() {
         if (mate != null) {
             return if (mate > 0) "M$mate 100%" else "M${-mate} 0%"
         }
-        val win = 100.0 / (1.0 + Math.exp(-0.00368208 * line.cp))
+        val win = (100.0 / (1.0 + Math.exp(-0.00368208 * line.cp))).coerceIn(0.0, 100.0)
         val pawns = String.format(Locale.US, "%+.1f", line.cp / 100.0)
         return "$pawns ${win.roundToInt()}%"
     }
@@ -295,9 +646,9 @@ class CaptureService : Service() {
         job.cancel()
         try { engine.stop() } catch (_: Exception) { }
         try { projection?.unregisterCallback(projectionCallback) } catch (_: Exception) { }
-        try { virtualDisplay?.release() } catch (_: Exception) { }
+        closeCapture()
         try { projection?.stop() } catch (_: Exception) { }
-        try { imageReader?.close() } catch (_: Exception) { }
+        projection = null
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
