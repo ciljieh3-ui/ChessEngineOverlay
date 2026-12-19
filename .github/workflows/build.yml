@@ -11,14 +11,31 @@ jobs:
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_NDK: /usr/local/lib/android/sdk/ndk/27.3.13750724
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: List SDK
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Fetch Stockfish arm64
         run: |
-          echo "platforms:"; ls $ANDROID_SDK_ROOT/platforms || true
-          echo "build-tools:"; ls $ANDROID_SDK_ROOT/build-tools || true
-          echo "ndk:"; ls $ANDROID_SDK_ROOT/ndk || true
-          echo "cmdline-tools:"; ls $ANDROID_SDK_ROOT/cmdline-tools || true
-          find $ANDROID_SDK_ROOT -maxdepth 2 -name sdkmanager -type f 2>/dev/null
+          chmod +x scripts/fetch_stockfish.sh
+          ./scripts/fetch_stockfish.sh
+
+      - name: Build debug APK
+        uses: gradle/gradle-build-action@v3
+        with:
+          gradle-version: 8.7
+          build-root-directory: .
+          arguments: assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
