@@ -56,8 +56,11 @@ class CaptureService : Service() {
         engine = EngineBridge(this)
         try { engine.start() } catch (_: Exception) { }
         moveSelector = MoveSelector(sessionPrefs, cfgPrefs, engine)
-        registerReceiver(receiver, IntentFilter("com.phantom.chessengine.TOGGLE_SIDE"))
-        registerReceiver(receiver, IntentFilter("com.phantom.chessengine.TOGGLE_FLIP"))
+        val filter = IntentFilter().apply {
+            addAction("com.phantom.chessengine.TOGGLE_SIDE")
+            addAction("com.phantom.chessengine.TOGGLE_FLIP")
+        }
+        registerReceiver(receiver, filter)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -65,10 +68,11 @@ class CaptureService : Service() {
         val data = intent?.getParcelableExtra("data") as? Intent
         if (data == null) return START_NOT_STICKY
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projection = mpm.getMediaProjection(code, data)
+        val proj = mpm.getMediaProjection(code, data) ?: return START_NOT_STICKY
+        projection = proj
         val dm = resources.displayMetrics
         imageReader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 3)
-        virtualDisplay = projection?.createVirtualDisplay(
+        virtualDisplay = proj.createVirtualDisplay(
             "chesscap", dm.widthPixels, dm.heightPixels, dm.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader!!.surface, null, null
