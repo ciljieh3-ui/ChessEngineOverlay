@@ -31,15 +31,18 @@ jobs:
       - name: Fetch Stockfish arm64
         run: |
           chmod +x scripts/fetch_stockfish.sh
-          ./scripts/fetch_stockfish.sh
+          ./scripts/fetch_stockfish.sh > /tmp/fetch.log 2>&1
+          status=$?
+          tail -n 20 /tmp/fetch.log
+          exit $status
 
       - name: Build debug APK
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace > /tmp/build.log 2>&1
           status=$?
-          echo "===== LAST 100 LINES ====="
-          tail -n 100 /tmp/build.log
+          echo "===== LAST 120 LINES ====="
+          tail -n 120 /tmp/build.log
           if [ $status -ne 0 ]; then
             exit $status
           fi
