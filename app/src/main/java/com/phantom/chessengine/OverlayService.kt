@@ -40,11 +40,13 @@ class OverlayService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("overlay", Context.MODE_PRIVATE) }
 
+    @Volatile private var panelRectCache: RectF? = null
+
     companion object {
         @Volatile private var instance: OverlayService? = null
 
-        fun update(text: String) {
-            instance?.handler?.post { instance?.setMoveText(text) }
+        fun update(text: String, eval: String = "") {
+            instance?.handler?.post { instance?.setTexts(text, eval) }
         }
 
         fun setArrow(from: Int, to: Int, label: String, rect: RectF, flipped: Boolean) {
@@ -65,19 +67,30 @@ class OverlayService : Service() {
             }
         }
 
-        /** Hides both overlay windows briefly so screen capture does not include them. */
-        fun setVisible(visible: Boolean) {
+        /**
+         * Hides our windows briefly so a screen capture does not include them.
+         * The panel is only hidden when it overlaps the board area.
+         */
+        fun setCaptureHidden(hidden: Boolean, hidePanel: Boolean) {
             instance?.handler?.post {
                 val inst = instance ?: return@post
-                val v = if (visible) View.VISIBLE else View.INVISIBLE
-                inst.panel?.visibility = v
-                inst.arrowView?.visibility = v
+                if (hidden) {
+                    inst.arrowView?.visibility = View.INVISIBLE
+                    if (hidePanel) inst.panel?.visibility = View.INVISIBLE
+                } else {
+                    inst.arrowView?.visibility = View.VISIBLE
+                    inst.panel?.visibility = View.VISIBLE
+                }
             }
         }
+
+        /** Last known panel bounds in screen pixels, or null when unknown. */
+        fun panelRect(): RectF? = instance?.panelRectCache
     }
 
-    private fun setMoveText(text: String) {
-        moveText?.text = text
+    private fun setTexts(main: String, eval: String) {
+        moveText?.text = main
+        evalText?.text = eval
     }
 
     override fun onCreate() {
@@ -104,6 +117,18 @@ class OverlayService : Service() {
         try {
             windowManager?.addView(view, lp)
             arrowView = view
+        } catch (_: Exception) { }
+    }
+
+    private fun updatePanelRect(v: View) {
+        try {
+            if (v.width <= 0 || v.height <= 0) return
+            val loc = IntArray(2)
+            v.getLocationOnScreen(loc)
+            panelRectCache = RectF(
+                loc[0].toFloat(), loc[1].toFloat(),
+                (loc[0] + v.width).toFloat(), (loc[1] + v.height).toFloat()
+            )
         } catch (_: Exception) { }
     }
 
@@ -150,8 +175,8 @@ class OverlayService : Service() {
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         btnRow = row
 
-        val btnWb = makeButton("W/B") { sendBroadcast(Intent("com.phantom.chessengine.TOGGLE_SIDE")) }
-        val btnFlip = makeButton("FLIP") { sendBroadcast(Intent("com.phantom.chessengine.TOGGLE_FLIP")) }
+        val btnWb = makeButton("W/B") { sendBroadcast(Intent("com.phantom.chessengine.TOGGLE_SIDE").setPackage(packageName)) }
+        val btnFlip = makeButton("FLIP") { sendBroadcast(Intent("com.phantom.chessengine.TOGGLE_FLIP").setPackage(packageName)) }
         val btnX = makeButton("X") {
             stopService(Intent(this@OverlayService, CaptureService::class.java))
             stopSelf()
@@ -177,6 +202,8 @@ class OverlayService : Service() {
         applyTextSizes(lp.width)
         panel = root
 
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> root.post { updatePanelRect(root) } }
+
         var startX = 0
         var startY = 0
         var touchX = 0f
@@ -196,6 +223,7 @@ class OverlayService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     prefs.edit().putInt("panel_x", lp.x).putInt("panel_y", lp.y).apply()
+                    root.post { updatePanelRect(root) }
                     true
                 }
                 else -> false
@@ -224,6 +252,7 @@ class OverlayService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     prefs.edit().putInt("panel_w", lp.width).putInt("panel_h", lp.height).apply()
+                    root.post { updatePanelRect(root) }
                     true
                 }
                 else -> false
@@ -232,6 +261,7 @@ class OverlayService : Service() {
 
         try {
             windowManager?.addView(root, lp)
+            root.post { updatePanelRect(root) }
         } catch (_: Exception) {
             stopSelf()
         }
@@ -267,6 +297,7 @@ class OverlayService : Service() {
         arrowView?.let { try { windowManager?.removeView(it) } catch (_: Exception) { } }
         panel = null
         arrowView = null
+        panelRectCache = null
         instance = null
     }
 
