@@ -64,6 +64,16 @@ class OverlayService : Service() {
                 }
             }
         }
+
+        /** Hides both overlay windows briefly so screen capture does not include them. */
+        fun setVisible(visible: Boolean) {
+            instance?.handler?.post {
+                val inst = instance ?: return@post
+                val v = if (visible) View.VISIBLE else View.INVISIBLE
+                inst.panel?.visibility = v
+                inst.arrowView?.visibility = v
+            }
+        }
     }
 
     private fun setMoveText(text: String) {
@@ -125,7 +135,7 @@ class OverlayService : Service() {
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         val mt = TextView(this).apply {
-            text = "\u2014"
+            text = "—"
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             maxLines = 2
@@ -158,7 +168,7 @@ class OverlayService : Service() {
 
         // Resize grip at bottom-right corner.
         val grip = TextView(this).apply {
-            text = "\u25E2"
+            text = "◢"
             setTextColor(Color.parseColor("#CCFFFFFF"))
             gravity = Gravity.CENTER
         }

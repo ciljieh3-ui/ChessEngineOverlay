@@ -10,6 +10,7 @@ import android.content.IntentFilter
 import android.content.BroadcastReceiver
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
@@ -173,9 +174,14 @@ class CaptureService : Service() {
     private suspend fun captureLoop(ir: ImageReader, w: Int, h: Int) {
         var lastBoard = ""
         var lastFen = ""
+        var activeRect: RectF? = null
         while (scope.isActive) {
             try {
+                // Hide our own overlay so the capture shows only the game app.
+                OverlayService.setVisible(false)
+                delay(70)
                 val img = ir.acquireLatestImage()
+                OverlayService.setVisible(true)
                 if (img != null) {
                     val bmp = try {
                         imageToBitmap(img, w, h)
@@ -183,53 +189,81 @@ class CaptureService : Service() {
                         try { img.close() } catch (_: Exception) { }
                     }
                     try {
-                        val board = if (forceReanalyze) {
-                            forceReanalyze = false
-                            lastBoard = ""
-                            reader.readBoard(bmp, flipped)
-                        } else {
-                            reader.readBoard(bmp, flipped)
+                        var board = ""
+                        // 1) Reuse the last board area while it still gives a valid board.
+                        activeRect?.let { rect ->
+                            board = safeRead(bmp, rect)
+                            if (!reader.isValidBoard(board)) board = ""
                         }
-                        if (board.isNotEmpty() && board != lastBoard) {
-                            val prev = lastBoard
-                            lastBoard = board
-                            if (prev.isNotEmpty() && reader.isValidBoard(prev) && reader.isValidBoard(board)) {
-                                // Board changed: the side to move switched.
-                                sideToMove = if (sideToMove == 'w') 'b' else 'w'
-                                cfgPrefs.edit().putString("side_to_move", sideToMove.toString()).apply()
+                        // 2) Auto-detect the board area.
+                        if (board.isEmpty()) {
+                            reader.resetSet()
+                            val auto = reader.detectBoard(bmp)
+                            if (auto != null) {
+                                board = safeRead(bmp, auto)
+                                if (reader.isValidBoard(board)) {
+                                    activeRect = auto
+                                } else {
+                                    board = ""
+                                    activeRect = null
+                                }
                             }
-                            if (!reader.isValidBoard(board)) {
-                                lastFen = ""
-                                OverlayService.clearArrow()
-                                OverlayService.update("Papan tidak terbaca - cek Calibrate")
-                            } else {
+                        }
+                        // 3) Manual calibration as fallback.
+                        if (board.isEmpty()) {
+                            val manual = reader.boardRect()
+                            if (manual != null) {
+                                board = safeRead(bmp, manual)
+                                if (reader.isValidBoard(board)) activeRect = manual else board = ""
+                            }
+                        }
+                        if (board.isEmpty()) {
+                            lastBoard = ""
+                            lastFen = ""
+                            OverlayService.clearArrow()
+                            OverlayService.update("Papan tidak ditemukan")
+                        } else {
+                            if (forceReanalyze) {
+                                forceReanalyze = false
+                                lastBoard = ""
+                            }
+                            if (board != lastBoard) {
+                                val prev = lastBoard
+                                lastBoard = board
+                                if (prev.isNotEmpty() && reader.isValidBoard(prev)) {
+                                    // Board changed: the side to move switched.
+                                    sideToMove = if (sideToMove == 'w') 'b' else 'w'
+                                    cfgPrefs.edit().putString("side_to_move", sideToMove.toString()).apply()
+                                }
                                 val fen = reader.buildFen(board, sideToMove)
                                 if (fen != lastFen) {
                                     lastFen = fen
-                                    analyzeAndShow(fen)
+                                    analyzeAndShow(fen, activeRect)
                                 }
                             }
-                        } else if (board.isEmpty()) {
-                            OverlayService.clearArrow()
-                            OverlayService.update("Kalibrasi papan dulu")
                         }
                     } catch (_: Exception) {
                     } finally {
                         bmp.recycle()
                     }
                 }
-            } catch (_: Exception) { }
-            delay(450)
+            } catch (_: Exception) {
+                OverlayService.setVisible(true)
+            }
+            delay(400)
         }
     }
 
-    private fun analyzeAndShow(fen: String) {
+    private fun safeRead(bmp: Bitmap, rect: RectF): String {
+        return try { reader.readBoard(bmp, flipped, rect) } catch (_: Exception) { "" }
+    }
+
+    private fun analyzeAndShow(fen: String, rect: RectF?) {
         val lines = engine.analyze(fen, 1, 1200)
         val best = lines.firstOrNull() ?: return
         val label = formatEval(best)
         val from = squareIndex(best.move, 0)
         val to = squareIndex(best.move, 2)
-        val rect = reader.boardRect()
         if (from >= 0 && to >= 0 && rect != null) {
             OverlayService.setArrow(from, to, label, rect, flipped)
         }

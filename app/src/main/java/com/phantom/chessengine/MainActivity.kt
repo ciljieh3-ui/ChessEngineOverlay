@@ -53,7 +53,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 24, 24, 24)
         }
-        val btnCalibrate = Button(this).apply { text = "Calibrate board" }
+        val btnCalibrate = Button(this).apply { text = "Calibrate board (optional)" }
         val btnSettings = Button(this).apply { text = "Settings" }
         val btnReset = Button(this).apply { text = "Reset session" }
         val btnStart = Button(this).apply { text = "Start engine overlay" }
@@ -130,10 +130,6 @@ class MainActivity : AppCompatActivity() {
                 notifPermissionLauncher.launch(perm)
                 return
             }
-        }
-        if (cfg.getFloat("board_l", -1f) < 0f) {
-            Toast.makeText(this, "Calibrate first", Toast.LENGTH_SHORT).show()
-            return
         }
         startService(Intent(this, OverlayService::class.java))
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
