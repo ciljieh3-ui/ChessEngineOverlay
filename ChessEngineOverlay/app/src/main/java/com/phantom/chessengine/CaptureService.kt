@@ -42,6 +42,7 @@ class CaptureService : Service() {
         const val CALIB_FILE = "calib_screen.png"
         private const val ACTION_TOGGLE_SIDE = "com.phantom.chessengine.TOGGLE_SIDE"
         private const val ACTION_TOGGLE_FLIP = "com.phantom.chessengine.TOGGLE_FLIP"
+        private const val ACTION_CYCLE_LEVEL = "com.phantom.chessengine.CYCLE_LEVEL"
         private const val HIDE_MS = 55L
         private const val POLL_MS = 220L
         private const val DIFF_SAMPLES = 80
@@ -70,7 +71,14 @@ class CaptureService : Service() {
 
     @Volatile private var toggleSideRequested = false
     @Volatile private var flipRequested = false
+    @Volatile private var cycleLevelRequested = false
     @Volatile private var reevaluate = false
+
+    // Engine strength profiles (like ChessArrow engine profiles).
+    // Each level changes how long Stockfish may think.
+    private val levelNames = arrayOf("Kuat", "Sedang", "Lemah", "Kilat")
+    private val levelTimes = intArrayOf(1000, 500, 200, 60)
+    private var levelIdx = 0
 
     // Board tracking state, owned by the capture loop.
     private var activeRect: RectF? = null
@@ -101,6 +109,7 @@ class CaptureService : Service() {
             when (intent?.action) {
                 ACTION_TOGGLE_SIDE -> toggleSideRequested = true
                 ACTION_TOGGLE_FLIP -> flipRequested = true
+                ACTION_CYCLE_LEVEL -> cycleLevelRequested = true
             }
         }
     }
@@ -113,9 +122,11 @@ class CaptureService : Service() {
         flipped = cfgPrefs.getBoolean("board_flip", false)
         flipManual = cfgPrefs.getBoolean("flip_manual", false)
         playerColor = if (flipped) 'b' else 'w'
+        levelIdx = cfgPrefs.getInt("engine_level", 0).coerceIn(0, levelTimes.size - 1)
         val filter = IntentFilter().apply {
             addAction(ACTION_TOGGLE_SIDE)
             addAction(ACTION_TOGGLE_FLIP)
+            addAction(ACTION_CYCLE_LEVEL)
         }
         ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
@@ -281,6 +292,12 @@ class CaptureService : Service() {
                     playerColor = if (flipped) 'b' else 'w'
                     cfgPrefs.edit().putBoolean("board_flip", flipped).putBoolean("flip_manual", true).apply()
                     lastView = lastPhysical?.let { reader.toView(it, flipped) }
+                    reevaluate = true
+                }
+                if (cycleLevelRequested) {
+                    cycleLevelRequested = false
+                    levelIdx = (levelIdx + 1) % levelTimes.size
+                    cfgPrefs.edit().putInt("engine_level", levelIdx).apply()
                     reevaluate = true
                 }
                 if (reevaluate) {
@@ -557,7 +574,8 @@ class CaptureService : Service() {
             return
         }
         val fen = reader.buildFen(view, sideToMove)
-        val lines = try { engine.analyze(fen, 2, 1000) } catch (_: Exception) { emptyList() }
+        val thinkMs = levelTimes[levelIdx]
+        val lines = try { engine.analyze(fen, 2, thinkMs) } catch (_: Exception) { emptyList() }
         val best = lines.firstOrNull()
         if (best == null) {
             OverlayService.clearArrow()
@@ -575,10 +593,11 @@ class CaptureService : Service() {
         } else {
             OverlayService.clearArrow()
         }
+        val lvName = levelNames[levelIdx]
         val evalText = if (alt != null && from2 >= 0 && to2 >= 0) {
-            "$label  \u2022  ${alt.move} ${formatEval(alt)}"
+            "$lvName  \u2022  $label  \u2022  ${alt.move} ${formatEval(alt)}"
         } else {
-            label
+            "$lvName  \u2022  $label"
         }
         setPanel(best.move, evalText)
     }
