@@ -63,6 +63,7 @@ class CaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val code = intent?.getIntExtra("code", 0) ?: 0
         val data = intent?.getParcelableExtra("data") as? Intent
+        if (data == null) return START_NOT_STICKY
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         projection = mpm.getMediaProjection(code, data)
         val dm = resources.displayMetrics
@@ -106,7 +107,7 @@ class CaptureService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         try { unregisterReceiver(receiver) } catch (_: Exception) { }
-        scope.cancel()
+        job.cancel()
         try { engine.stop() } catch (_: Exception) { }
         try { virtualDisplay?.release() } catch (_: Exception) { }
         try { projection?.stop() } catch (_: Exception) { }
