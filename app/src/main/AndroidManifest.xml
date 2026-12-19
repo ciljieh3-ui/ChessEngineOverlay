@@ -7,9 +7,11 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
+        android:name=".App"
         android:label="ChessEngine"
         android:allowBackup="false"
-        android:icon="@android:drawable/ic_menu_help">
+        android:icon="@android:drawable/ic_menu_help"
+        android:theme="@style/Theme.AppCompat.Light.NoActionBar">
         <activity
             android:name=".MainActivity"
             android:exported="true"
