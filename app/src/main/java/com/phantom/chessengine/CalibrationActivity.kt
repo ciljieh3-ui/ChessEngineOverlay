@@ -37,7 +37,7 @@ class CalibrationActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            acquireScreenshot(result.resultCode, result.data!!)
+            Thread { acquireScreenshot(result.resultCode, result.data!!) }.start()
         } else {
             finish()
         }
@@ -72,8 +72,8 @@ class CalibrationActivity : AppCompatActivity() {
         vd.release()
         projection.stop()
         reader.close()
-        if (screenBmp == null) { finish(); return }
-        buildUi()
+        if (screenBmp == null) { runOnUiThread { finish() }; return }
+        runOnUiThread { buildUi() }
     }
 
     private fun buildUi() {
