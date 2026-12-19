@@ -344,10 +344,9 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
             if (r in 0..7 && c in 0..7 && view[r][c] == king) return true
         }
         // Sliding pieces.
-        val rook = if (whiteKing) 'k' else 'K'
+        val rook = if (whiteKing) 'r' else 'R'
         val bishop = if (whiteKing) 'b' else 'B'
         val queen = if (whiteKing) 'q' else 'Q'
-        val rookPiece = if (whiteKing) 'r' else 'R'
         val ortho = arrayOf(intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1))
         val diag = arrayOf(intArrayOf(1, 1), intArrayOf(1, -1), intArrayOf(-1, 1), intArrayOf(-1, -1))
         for (d in ortho) {
@@ -356,7 +355,7 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
             while (r in 0..7 && c in 0..7) {
                 val ch = view[r][c]
                 if (ch != '.') {
-                    if (ch == rookPiece || ch == queen) return true
+                    if (ch == rook || ch == queen) return true
                     break
                 }
                 r += d[0]
@@ -391,7 +390,7 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
         if (view[7][4] == 'K' && view[7][0] == 'R') sb.append('Q')
         if (view[0][4] == 'k' && view[0][7] == 'r') sb.append('k')
         if (view[0][4] == 'k' && view[0][0] == 'r') sb.append('q')
-        if (sb.isEmpty()) return "-" else return sb.toString()
+        return if (sb.isEmpty()) "-" else sb.toString()
     }
 
     private fun pickSet(cells: Array<Array<Cell?>>): String {
