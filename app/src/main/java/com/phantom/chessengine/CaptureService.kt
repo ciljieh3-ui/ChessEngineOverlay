@@ -81,26 +81,30 @@ class CaptureService : Service() {
         scope.launch {
             val ir = imageReader!!
             while (isActive) {
-                val img = ir.acquireLatestImage()
-                if (img != null) {
-                    val bmp = imageToBitmap(img, dm.widthPixels, dm.heightPixels)
-                    img.close()
-                    try {
-                        val fen = reader.readFen(bmp, sideToMove, flipped)
-                        val sel = moveSelector.select(fen)
-                        if (sel != null) {
-                            OverlayService.update("${sel.move} (${sel.uciIndex + 1}/5, ${sel.thinkMs}ms)")
-                            OverlayService.updateEngineInfo(sel.move, 0)
-                            delay(sel.thinkMs)
-                        } else {
+                try {
+                    val img = ir.acquireLatestImage()
+                    if (img != null) {
+                        val bmp = imageToBitmap(img, dm.widthPixels, dm.heightPixels)
+                        img.close()
+                        try {
+                            val fen = reader.readFen(bmp, sideToMove, flipped)
+                            val sel = moveSelector.select(fen)
+                            if (sel != null) {
+                                OverlayService.update("${sel.move} (${sel.uciIndex + 1}/5, ${sel.thinkMs}ms)")
+                                OverlayService.updateEngineInfo(sel.move, 0)
+                                delay(sel.thinkMs)
+                            } else {
+                                delay(700)
+                            }
+                        } catch (_: Exception) {
                             delay(700)
+                        } finally {
+                            bmp.recycle()
                         }
-                    } catch (_: Exception) {
+                    } else {
                         delay(700)
-                    } finally {
-                        bmp.recycle()
                     }
-                } else {
+                } catch (_: Exception) {
                     delay(700)
                 }
             }
