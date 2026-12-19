@@ -8,6 +8,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -18,16 +21,16 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK
+      - name: Accept SDK licenses
         run: |
-          sdkmanager "ndk;26.3.11579264"
+          yes | $ANDROID_SDK_ROOT/cmdline-tools/16.0/bin/sdkmanager --licenses || true
+
+      - name: Install Android SDK packages
+        run: |
+          $ANDROID_SDK_ROOT/cmdline-tools/16.0/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools" "ndk;26.3.11579264"
           echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> $GITHUB_ENV
 
       - name: Fetch Stockfish arm64
-        working-directory: ChessEngineOverlay
         run: |
           chmod +x scripts/fetch_stockfish.sh
           ./scripts/fetch_stockfish.sh
@@ -36,11 +39,11 @@ jobs:
         uses: gradle/gradle-build-action@v3
         with:
           gradle-version: 8.7
-          build-root-directory: ChessEngineOverlay
+          build-root-directory: .
           arguments: assembleDebug --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
-          path: ChessEngineOverlay/app/build/outputs/apk/debug/*.apk
+          path: app/build/outputs/apk/debug/*.apk
