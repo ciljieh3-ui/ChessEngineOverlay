@@ -4,14 +4,27 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.RectF
+import kotlin.math.abs
+import kotlin.math.max
 
+/**
+ * Reads the chess.com board from a screen capture.
+ * Pieces are recognised by silhouette matching against the bundled "neo" piece set.
+ * Works with any flat-colour board theme because each square's background colour
+ * is estimated from the square border before matching.
+ */
 class BoardReader(private val context: Context, private val prefs: SharedPreferences) {
-    private val templates: Map<Char, Bitmap> = loadTemplates()
 
-    private fun loadTemplates(): Map<Char, Bitmap> {
-        val names = mapOf(
+    companion object {
+        private const val N = 32
+        private const val INNER = 0.12f
+        private const val FG_DIFF = 45
+        private const val MIN_FILL = 0.06
+        private const val WHITE_LUM = 135.0
+        private const val MAX_DIST = 0.85
+
+        private val NAMES = mapOf(
             'P' to "wp.png", 'p' to "bp.png",
             'N' to "wn.png", 'n' to "bn.png",
             'B' to "wb.png", 'b' to "bb.png",
@@ -19,12 +32,36 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
             'Q' to "wq.png", 'q' to "bq.png",
             'K' to "wk.png", 'k' to "bk.png"
         )
-        val out = mutableMapOf<Char, Bitmap>()
-        for ((k, v) in names) {
+    }
+
+    private val templates: Map<Char, Array<BooleanArray>> = loadTemplates()
+
+    private fun loadTemplates(): Map<Char, Array<BooleanArray>> {
+        val out = mutableMapOf<Char, Array<BooleanArray>>()
+        for ((ch, name) in NAMES) {
             try {
-                context.assets.open("pieces/$v").use { s ->
-                    val bmp = android.graphics.BitmapFactory.decodeStream(s)
-                    if (bmp != null) out[k] = scale(bmp, 32, 32)
+                context.assets.open("pieces/$name").use { stream ->
+                    val src = android.graphics.BitmapFactory.decodeStream(stream) ?: return@use
+                    val x0 = (src.width * INNER).toInt()
+                    val y0 = (src.height * INNER).toInt()
+                    val w = src.width - 2 * x0
+                    val h = src.height - 2 * y0
+                    if (w > 2 && h > 2) {
+                        val mask = Array(N) { BooleanArray(N) }
+                        for (j in 0 until N) {
+                            for (i in 0 until N) {
+                                var a = 0
+                                for (sy in 0..1) for (sx in 0..1) {
+                                    val px = (x0 + ((i * 2 + sx) * w) / (N * 2)).coerceIn(0, src.width - 1)
+                                    val py = (y0 + ((j * 2 + sy) * h) / (N * 2)).coerceIn(0, src.height - 1)
+                                    a += Color.alpha(src.getPixel(px, py))
+                                }
+                                mask[j][i] = a / 4 > 128
+                            }
+                        }
+                        out[ch] = mask
+                    }
+                    src.recycle()
                 }
             } catch (_: Exception) { }
         }
@@ -37,6 +74,7 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
         val t = prefs.getFloat("board_t", -1f)
         val r = prefs.getFloat("board_r", -1f)
         val b = prefs.getFloat("board_b", -1f)
+        if (r <= l || b <= t) return null
         return RectF(l, t, r, b)
     }
 
@@ -49,97 +87,167 @@ class BoardReader(private val context: Context, private val prefs: SharedPrefere
             .apply()
     }
 
-    fun readFen(screen: Bitmap, sideToMove: Char, flipped: Boolean): String {
-        val rect = boardRect() ?: return "8/8/8/8/8/8/8/8 $sideToMove KQkq - 0 1"
-        val l = rect.left.toInt().coerceIn(0, screen.width - 1)
-        val t = rect.top.toInt().coerceIn(0, screen.height - 1)
-        val r = rect.right.toInt().coerceIn(l + 1, screen.width)
-        val b = rect.bottom.toInt().coerceIn(t + 1, screen.height)
-        val board = Bitmap.createBitmap(screen, l, t, r - l, b - t)
-        val cell = (board.width / 8).coerceAtLeast(1)
+    /** Returns the 8-row FEN board part, e.g. "rnbqkbnr/pppppppp/8/.../RNBQKBNR". */
+    fun readBoard(screen: Bitmap, flipped: Boolean): String {
+        val rect = boardRect() ?: return ""
+        val l = rect.left.toInt().coerceIn(0, screen.width - 2)
+        val t = rect.top.toInt().coerceIn(0, screen.height - 2)
+        val r = rect.right.toInt().coerceIn(l + 2, screen.width)
+        val b = rect.bottom.toInt().coerceIn(t + 2, screen.height)
+        val bw = r - l
+        val bh = b - t
         val grid = Array(8) { CharArray(8) { '.' } }
-        for (row in 0 until 8) {
-            for (col in 0 until 8) {
-                val x = col * cell
-                val y = row * cell
-                val w = if (col == 7) board.width - x else cell
-                val h = if (row == 7) board.height - y else cell
-                val cellBmp = Bitmap.createBitmap(board, x, y, w, h)
-                val scaled = scale(cellBmp, 32, 32)
-                grid[row][col] = classify(scaled)
-                cellBmp.recycle()
-                scaled.recycle()
+        for (sr in 0 until 8) {
+            for (sc in 0 until 8) {
+                val cw = if (sc == 7) bw - (sc * bw) / 8 else ((sc + 1) * bw) / 8 - (sc * bw) / 8
+                val ch = if (sr == 7) bh - (sr * bh) / 8 else ((sr + 1) * bh) / 8 - (sr * bh) / 8
+                val cx = l + (sc * bw) / 8
+                val cy = t + (sr * bh) / 8
+                grid[sr][sc] = classifyCell(screen, cx, cy, cw, ch)
             }
         }
-        board.recycle()
-        // Build ranks indexed by chess rank (0=rank1 .. 7=rank8), then output rank8..rank1.
-        val byRank = Array(8) { StringBuilder() }
-        for (screenRow in 0 until 8) {
-            val chessRank = if (flipped) screenRow else 7 - screenRow
+        val out = ArrayList<String>(8)
+        for (orow in 0 until 8) {
+            val sr = if (flipped) 7 - orow else orow
             val sb = StringBuilder()
-            for (screenCol in 0 until 8) {
-                val chessCol = if (flipped) 7 - screenCol else screenCol
-                sb.append(grid[screenRow][screenCol])
+            var empty = 0
+            for (ocol in 0 until 8) {
+                val sc = if (flipped) 7 - ocol else ocol
+                val ch = grid[sr][sc]
+                if (ch == '.') {
+                    empty++
+                } else {
+                    if (empty > 0) { sb.append(empty); empty = 0 }
+                    sb.append(ch)
+                }
             }
-            // reverse file order if flipped
-            val line = if (flipped) sb.reverse().toString() else sb.toString()
-            byRank[chessRank].append(line)
+            if (empty > 0) sb.append(empty)
+            out.add(sb.toString())
         }
-        val outRanks = (7 downTo 0).map { byRank[it].toString() }
-        val fenBoard = outRanks.joinToString("/")
-        return "$fenBoard $sideToMove KQkq - 0 1"
+        return out.joinToString("/")
     }
 
-    private fun classify(cell: Bitmap): Char {
-        if (variance(cell) < 400.0) return '.'
-        var bestChar = '.'
-        var bestScore = Double.MAX_VALUE
-        for ((ch, tmpl) in templates) {
-            val s = meanAbsDiff(cell, tmpl)
-            if (s < bestScore) {
-                bestScore = s
-                bestChar = ch
-            }
-        }
-        if (bestScore > 55.0) return '.'
-        return bestChar
+    fun buildFen(board: String, sideToMove: Char): String {
+        val castling = castlingRights(board)
+        return "$board $sideToMove $castling - 0 1"
     }
 
-    private fun variance(bmp: Bitmap): Double {
-        var sum = 0.0
-        var sumsq = 0.0
-        val n = bmp.width * bmp.height
-        for (y in 0 until bmp.height) {
-            for (x in 0 until bmp.width) {
-                val c = bmp.getPixel(x, y)
-                val g = (Color.red(c) + Color.green(c) + Color.blue(c)) / 3.0
-                sum += g
-                sumsq += g * g
-            }
-        }
-        val mean = sum / n
-        return sumsq / n - mean * mean
+    fun readFen(screen: Bitmap, sideToMove: Char, flipped: Boolean): String {
+        val board = readBoard(screen, flipped)
+        if (board.isEmpty()) return "8/8/8/8/8/8/8/8 $sideToMove - - 0 1"
+        return buildFen(board, sideToMove)
     }
 
-    private fun meanAbsDiff(a: Bitmap, b: Bitmap): Double {
-        val aw = a.width; val ah = a.height
-        val bw = b.width; val bh = b.height
-        // assume same size
-        var total = 0.0
-        val n = aw * ah
-        for (y in 0 until ah) {
-            for (x in 0 until aw) {
-                val ca = a.getPixel(x, y)
-                val cb = b.getPixel(x, y)
-                total += Math.abs(Color.red(ca) - Color.red(cb))
-                total += Math.abs(Color.green(ca) - Color.green(cb))
-                total += Math.abs(Color.blue(ca) - Color.blue(cb))
+    fun isValidBoard(board: String): Boolean {
+        if (templates.isEmpty()) return false
+        val rows = board.split("/")
+        if (rows.size != 8) return false
+        var wk = 0
+        var bk = 0
+        for (row in rows) {
+            val expanded = expandRow(row) ?: return false
+            for (c in expanded) {
+                if (c == 'K') wk++
+                if (c == 'k') bk++
             }
         }
-        return total / (n * 3.0)
+        return wk == 1 && bk == 1
     }
 
-    fun scale(src: Bitmap, w: Int, h: Int): Bitmap {
-        return Bitmap.createScaledBitmap(src, w, h, true)
+    private fun expandRow(row: String): String? {
+        val sb = StringBuilder()
+        for (c in row) {
+            when {
+                c.isDigit() -> repeat(c - '0') { sb.append('.') }
+                c in "pnbrqkPNBRQK" -> sb.append(c)
+                else -> return null
+            }
+        }
+        return if (sb.length == 8) sb.toString() else null
+    }
+
+    private fun castlingRights(board: String): String {
+        val rows = board.split("/")
+        if (rows.size != 8) return "-"
+        val rank8 = expandRow(rows[0]) ?: return "-"
+        val rank1 = expandRow(rows[7]) ?: return "-"
+        val sb = StringBuilder()
+        if (rank1[4] == 'K' && rank1[7] == 'R') sb.append('K')
+        if (rank1[4] == 'K' && rank1[0] == 'R') sb.append('Q')
+        if (rank8[4] == 'k' && rank8[7] == 'r') sb.append('k')
+        if (rank8[4] == 'k' && rank8[0] == 'r') sb.append('q')
+        return if (sb.isEmpty()) "-" else sb.toString()
+    }
+
+    private fun classifyCell(screen: Bitmap, l: Int, t: Int, w: Int, h: Int): Char {
+        if (templates.isEmpty() || w < 4 || h < 4) return '.'
+        val ix0 = (w * INNER).toInt()
+        val iy0 = (h * INNER).toInt()
+        val iw = w - 2 * ix0
+        val ih = h - 2 * iy0
+        if (iw <= 2 || ih <= 2) return '.'
+        val bg = background(screen, l, t, w, h)
+        val mask = Array(N) { BooleanArray(N) }
+        var fg = 0
+        var lumSum = 0.0
+        for (j in 0 until N) {
+            val sy = (t + iy0 + ((j * 2 + 1) * ih) / (N * 2)).coerceIn(t, t + h - 1)
+            for (i in 0 until N) {
+                val sx = (l + ix0 + ((i * 2 + 1) * iw) / (N * 2)).coerceIn(l, l + w - 1)
+                val c = screen.getPixel(sx, sy)
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                val d = max(abs(r - bg[0]), max(abs(g - bg[1]), abs(b - bg[2])))
+                if (d > FG_DIFF) {
+                    mask[j][i] = true
+                    fg++
+                    lumSum += 0.299 * r + 0.587 * g + 0.114 * b
+                }
+            }
+        }
+        if (fg.toDouble() / (N * N) < MIN_FILL) return '.'
+        val white = lumSum / fg > WHITE_LUM
+        val candidates = if (white) "PNBRQK" else "pnbrqk"
+        var best = '.'
+        var bestD = Double.MAX_VALUE
+        for (ch in candidates) {
+            val tm = templates[ch] ?: continue
+            var uni = 0
+            var xor = 0
+            for (j in 0 until N) {
+                for (i in 0 until N) {
+                    val a = mask[j][i]
+                    val b = tm[j][i]
+                    if (a || b) uni++
+                    if (a != b) xor++
+                }
+            }
+            val d = xor.toDouble() / max(uni, 1)
+            if (d < bestD) { bestD = d; best = ch }
+        }
+        return if (bestD < MAX_DIST) best else '.'
+    }
+
+    /** Median colour of the square's outer ring (background colour). */
+    private fun background(screen: Bitmap, l: Int, t: Int, w: Int, h: Int): IntArray {
+        val m = (minOf(w, h) * 0.07f).toInt().coerceAtLeast(1)
+        val step = (minOf(w, h) / 18).coerceAtLeast(1)
+        val ring = ArrayList<Int>()
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                if (x < m || x >= w - m || y < m || y >= h - m) {
+                    ring.add(screen.getPixel(l + x, t + y))
+                }
+                x += step
+            }
+            y += step
+        }
+        if (ring.isEmpty()) return intArrayOf(0, 0, 0)
+        ring.sortBy { Color.red(it) + Color.green(it) + Color.blue(it) }
+        val c = ring[ring.size / 2]
+        return intArrayOf(Color.red(c), Color.green(c), Color.blue(c))
     }
 }
