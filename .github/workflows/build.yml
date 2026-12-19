@@ -22,17 +22,27 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Download Gradle
+        run: |
+          wget -q https://services.gradle.org/distributions/gradle-8.7-bin.zip -O /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /tmp
+          echo "/tmp/gradle-8.7/bin" >> $GITHUB_PATH
+
       - name: Fetch Stockfish arm64
         run: |
           chmod +x scripts/fetch_stockfish.sh
           ./scripts/fetch_stockfish.sh
 
       - name: Build debug APK
-        uses: gradle/gradle-build-action@v3
-        with:
-          gradle-version: 8.7
-          build-root-directory: .
-          arguments: assembleDebug --no-daemon
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --stacktrace > /tmp/build.log 2>&1
+          status=$?
+          echo "===== LAST 100 LINES ====="
+          tail -n 100 /tmp/build.log
+          if [ $status -ne 0 ]; then
+            exit $status
+          fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
