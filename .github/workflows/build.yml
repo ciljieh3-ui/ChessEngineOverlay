@@ -33,19 +33,25 @@ jobs:
           chmod +x scripts/fetch_stockfish.sh
           ./scripts/fetch_stockfish.sh > /tmp/fetch.log 2>&1
           status=$?
-          tail -n 20 /tmp/fetch.log
+          echo "FETCH_EXIT=$status"
           exit $status
 
       - name: Build debug APK
         run: |
-          set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace > /tmp/build.log 2>&1
           status=$?
-          echo "===== LAST 120 LINES ====="
-          tail -n 120 /tmp/build.log
-          if [ $status -ne 0 ]; then
-            exit $status
-          fi
+          echo "===== GRADLE ERRORS ====="
+          grep -iE "error|exception|failed|cannot" /tmp/build.log | tail -n 60
+          echo "===== LAST 40 LINES ====="
+          tail -n 40 /tmp/build.log
+          exit $status
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: /tmp/build.log
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
