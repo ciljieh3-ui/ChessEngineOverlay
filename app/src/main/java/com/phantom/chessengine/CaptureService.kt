@@ -28,6 +28,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
+import kotlin.math.roundToInt
 
 class CaptureService : Service() {
     companion object {
@@ -42,7 +44,6 @@ class CaptureService : Service() {
     private val scope = CoroutineScope(Dispatchers.Default + job)
     private lateinit var reader: BoardReader
     private lateinit var engine: EngineBridge
-    private lateinit var moveSelector: MoveSelector
     private var sideToMove: Char = 'w'
     private var flipped: Boolean = false
     private val cfgPrefs by lazy { getSharedPreferences("cfg", Context.MODE_PRIVATE) }
@@ -57,17 +58,28 @@ class CaptureService : Service() {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                "com.phantom.chessengine.TOGGLE_SIDE" -> sideToMove = if (sideToMove == 'w') 'b' else 'w'
-                "com.phantom.chessengine.TOGGLE_FLIP" -> flipped = !flipped
+                "com.phantom.chessengine.TOGGLE_SIDE" -> {
+                    sideToMove = if (sideToMove == 'w') 'b' else 'w'
+                    cfgPrefs.edit().putString("side_to_move", sideToMove.toString()).apply()
+                    forceReanalyze = true
+                }
+                "com.phantom.chessengine.TOGGLE_FLIP" -> {
+                    flipped = !flipped
+                    cfgPrefs.edit().putBoolean("board_flip", flipped).apply()
+                    forceReanalyze = true
+                }
             }
         }
     }
+
+    @Volatile private var forceReanalyze = false
 
     override fun onCreate() {
         super.onCreate()
         reader = BoardReader(this, cfgPrefs)
         engine = EngineBridge(this)
-        moveSelector = MoveSelector(sessionPrefs, cfgPrefs, engine)
+        sideToMove = cfgPrefs.getString("side_to_move", "w")?.firstOrNull() ?: 'w'
+        flipped = cfgPrefs.getBoolean("board_flip", false)
         val filter = IntentFilter().apply {
             addAction("com.phantom.chessengine.TOGGLE_SIDE")
             addAction("com.phantom.chessengine.TOGGLE_FLIP")
@@ -159,6 +171,8 @@ class CaptureService : Service() {
     }
 
     private suspend fun captureLoop(ir: ImageReader, w: Int, h: Int) {
+        var lastBoard = ""
+        var lastFen = ""
         while (scope.isActive) {
             try {
                 val img = ir.acquireLatestImage()
@@ -169,27 +183,76 @@ class CaptureService : Service() {
                         try { img.close() } catch (_: Exception) { }
                     }
                     try {
-                        val fen = reader.readFen(bmp, sideToMove, flipped)
-                        val sel = moveSelector.select(fen)
-                        if (sel != null) {
-                            OverlayService.update("${sel.move} (${sel.uciIndex + 1}/5, ${sel.thinkMs}ms)")
-                            OverlayService.updateEngineInfo(sel.move, 0)
-                            delay(sel.thinkMs)
+                        val board = if (forceReanalyze) {
+                            forceReanalyze = false
+                            lastBoard = ""
+                            reader.readBoard(bmp, flipped)
                         } else {
-                            delay(700)
+                            reader.readBoard(bmp, flipped)
+                        }
+                        if (board.isNotEmpty() && board != lastBoard) {
+                            val prev = lastBoard
+                            lastBoard = board
+                            if (prev.isNotEmpty() && reader.isValidBoard(prev) && reader.isValidBoard(board)) {
+                                // Board changed: the side to move switched.
+                                sideToMove = if (sideToMove == 'w') 'b' else 'w'
+                                cfgPrefs.edit().putString("side_to_move", sideToMove.toString()).apply()
+                            }
+                            if (!reader.isValidBoard(board)) {
+                                lastFen = ""
+                                OverlayService.clearArrow()
+                                OverlayService.update("Papan tidak terbaca - cek Calibrate")
+                            } else {
+                                val fen = reader.buildFen(board, sideToMove)
+                                if (fen != lastFen) {
+                                    lastFen = fen
+                                    analyzeAndShow(fen)
+                                }
+                            }
+                        } else if (board.isEmpty()) {
+                            OverlayService.clearArrow()
+                            OverlayService.update("Kalibrasi papan dulu")
                         }
                     } catch (_: Exception) {
-                        delay(700)
                     } finally {
                         bmp.recycle()
                     }
-                } else {
-                    delay(700)
                 }
-            } catch (_: Exception) {
-                delay(700)
-            }
+            } catch (_: Exception) { }
+            delay(450)
         }
+    }
+
+    private fun analyzeAndShow(fen: String) {
+        val lines = engine.analyze(fen, 1, 1200)
+        val best = lines.firstOrNull() ?: return
+        val label = formatEval(best)
+        val from = squareIndex(best.move, 0)
+        val to = squareIndex(best.move, 2)
+        val rect = reader.boardRect()
+        if (from >= 0 && to >= 0 && rect != null) {
+            OverlayService.setArrow(from, to, label, rect, flipped)
+        }
+        OverlayService.update("${best.move}   $label")
+    }
+
+    private fun formatEval(line: EngineBridge.Line): String {
+        val mate = line.mate
+        if (mate != null) {
+            return if (mate > 0) "M$mate 100%" else "M${-mate} 0%"
+        }
+        val win = 100.0 / (1.0 + Math.exp(-0.00368208 * line.cp))
+        val pawns = String.format(Locale.US, "%+.1f", line.cp / 100.0)
+        return "$pawns ${win.roundToInt()}%"
+    }
+
+    /** "e2" -> 0..63 with a1=0. Returns -1 for invalid input. */
+    private fun squareIndex(move: String, offset: Int): Int {
+        if (move.length < offset + 2) return -1
+        val f = move[offset] - 'a'
+        val r = move[offset + 1] - '1'
+        if (f !in 0..7 || r !in 0..7) return -1
+        return r * 8 + f
     }
 
     override fun onDestroy() {
