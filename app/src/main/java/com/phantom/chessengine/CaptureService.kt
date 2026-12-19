@@ -42,6 +42,7 @@ class CaptureService : Service() {
         const val CALIB_FILE = "calib_screen.png"
         private const val ACTION_TOGGLE_SIDE = "com.phantom.chessengine.TOGGLE_SIDE"
         private const val ACTION_TOGGLE_FLIP = "com.phantom.chessengine.TOGGLE_FLIP"
+        private const val ACTION_CYCLE_LEVEL = "com.phantom.chessengine.CYCLE_LEVEL"
         private const val HIDE_MS = 55L
         private const val POLL_MS = 220L
         private const val DIFF_SAMPLES = 80
@@ -70,7 +71,14 @@ class CaptureService : Service() {
 
     @Volatile private var toggleSideRequested = false
     @Volatile private var flipRequested = false
+    @Volatile private var cycleLevelRequested = false
     @Volatile private var reevaluate = false
+
+    // Engine strength profiles (like ChessArrow engine profiles).
+    // Each level changes how long Stockfish may think.
+    private val levelNames = arrayOf("Kuat", "Sedang", "Lemah", "Kilat")
+    private val levelTimes = intArrayOf(1000, 500, 200, 60)
+    private var levelIdx = 0
 
     // Board tracking state, owned by the capture loop.
     private var activeRect: RectF? = null
@@ -80,8 +88,15 @@ class CaptureService : Service() {
     private var resyncNeeded = true
     private var pendingView: Array<CharArray>? = null
     private var pendingCheck = false
+    private var pendingMover: Char? = null
+    private var pendingSan: String? = null
     private var lastPanelMain = ""
     private var lastPanelEval = ""
+
+    // Moves played in this game, in order, with the colour that made each move.
+    private val moves = ArrayList<Pair<Char, String>>()
+    private var panelMoves = ""
+    private var lastPanelMoves = ""
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -94,6 +109,7 @@ class CaptureService : Service() {
             when (intent?.action) {
                 ACTION_TOGGLE_SIDE -> toggleSideRequested = true
                 ACTION_TOGGLE_FLIP -> flipRequested = true
+                ACTION_CYCLE_LEVEL -> cycleLevelRequested = true
             }
         }
     }
@@ -106,9 +122,11 @@ class CaptureService : Service() {
         flipped = cfgPrefs.getBoolean("board_flip", false)
         flipManual = cfgPrefs.getBoolean("flip_manual", false)
         playerColor = if (flipped) 'b' else 'w'
+        levelIdx = cfgPrefs.getInt("engine_level", 0).coerceIn(0, levelTimes.size - 1)
         val filter = IntentFilter().apply {
             addAction(ACTION_TOGGLE_SIDE)
             addAction(ACTION_TOGGLE_FLIP)
+            addAction(ACTION_CYCLE_LEVEL)
         }
         ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
@@ -246,6 +264,8 @@ class CaptureService : Service() {
                     baseline = null
                     pendingView = null
                     pendingCheck = false
+                    pendingMover = null
+                    pendingSan = null
                     resyncNeeded = true
                     missCount = 0
                     lastPanelMain = ""
@@ -272,6 +292,12 @@ class CaptureService : Service() {
                     playerColor = if (flipped) 'b' else 'w'
                     cfgPrefs.edit().putBoolean("board_flip", flipped).putBoolean("flip_manual", true).apply()
                     lastView = lastPhysical?.let { reader.toView(it, flipped) }
+                    reevaluate = true
+                }
+                if (cycleLevelRequested) {
+                    cycleLevelRequested = false
+                    levelIdx = (levelIdx + 1) % levelTimes.size
+                    cfgPrefs.edit().putInt("engine_level", levelIdx).apply()
                     reevaluate = true
                 }
                 if (reevaluate) {
@@ -360,16 +386,22 @@ class CaptureService : Service() {
                                 } else {
                                     reader.resetSet()
                                     pendingView = null
+                                    pendingMover = null
+                                    pendingSan = null
                                 }
                             } else {
                                 reader.resetSet()
                                 pendingView = null
+                                pendingMover = null
+                                pendingSan = null
                             }
                         } finally {
                             try { bmp.recycle() } catch (_: Exception) { }
                         }
                     } else {
                         pendingView = null
+                        pendingMover = null
+                        pendingSan = null
                     }
                     baseline = null
                     resyncNeeded = true
@@ -475,16 +507,22 @@ class CaptureService : Service() {
             lastPhysical = grid
             lastView = view
             pendingView = null
+            pendingMover = null
+            pendingSan = null
+            resetMoves()
             showForTurn(view, rect)
             return
         }
         val mover = reader.inferMover(prev, view)
         if (mover != null) {
             val newSide = if (mover == 'w') 'b' else 'w'
+            val san = reader.describeMove(prev, view, mover) ?: "\u2026"
             val check = reader.checkSide(view)
             if (check != null && check != newSide) {
                 // Contradiction: do not trust a single noisy read.
                 pendingView = view
+                pendingMover = mover
+                pendingSan = san
                 pendingCheck = true
                 lastPhysical = grid
                 return
@@ -494,11 +532,17 @@ class CaptureService : Service() {
             lastPhysical = grid
             lastView = view
             pendingView = null
+            pendingMover = null
+            pendingSan = null
+            appendMove(mover, san)
             showForTurn(view, rect)
             return
         }
         if (expected != null) {
             // Confirmed ambiguous change (undo, new game, fast two-move sequence).
+            pendingMover?.let { m -> pendingSan?.let { s -> appendMove(m, s) } }
+            pendingMover = null
+            pendingSan = null
             val check = reader.checkSide(view)
             if (check != null) {
                 sideToMove = check
@@ -512,6 +556,8 @@ class CaptureService : Service() {
         }
         // Ambiguous change: confirm with one more clean read before touching the arrow.
         pendingView = view
+        pendingMover = null
+        pendingSan = null
         pendingCheck = true
         lastPhysical = grid
     }
@@ -528,7 +574,9 @@ class CaptureService : Service() {
             return
         }
         val fen = reader.buildFen(view, sideToMove)
-        val best = try { engine.analyze(fen, 1, 1000).firstOrNull() } catch (_: Exception) { null }
+        val thinkMs = levelTimes[levelIdx]
+        val lines = try { engine.analyze(fen, 2, thinkMs) } catch (_: Exception) { emptyList() }
+        val best = lines.firstOrNull()
         if (best == null) {
             OverlayService.clearArrow()
             setPanel("Tidak ada langkah", "")
@@ -537,19 +585,66 @@ class CaptureService : Service() {
         val label = formatEval(best)
         val from = squareIndex(best.move, 0)
         val to = squareIndex(best.move, 2)
+        val alt = lines.getOrNull(1)?.takeIf { it.move != best.move }
+        val from2 = if (alt != null) squareIndex(alt.move, 0) else -1
+        val to2 = if (alt != null) squareIndex(alt.move, 2) else -1
         if (from >= 0 && to >= 0) {
-            OverlayService.setArrow(from, to, label, rect, flipped)
+            OverlayService.setArrow(from, to, label, rect, flipped, from2, to2)
         } else {
             OverlayService.clearArrow()
         }
-        setPanel(best.move, label)
+        val lvName = levelNames[levelIdx]
+        val evalText = if (alt != null && from2 >= 0 && to2 >= 0) {
+            "$lvName  \u2022  $label  \u2022  ${alt.move} ${formatEval(alt)}"
+        } else {
+            "$lvName  \u2022  $label"
+        }
+        setPanel(best.move, evalText)
     }
 
     private fun setPanel(main: String, eval: String = "") {
-        if (main == lastPanelMain && eval == lastPanelEval) return
+        if (main == lastPanelMain && eval == lastPanelEval && panelMoves == lastPanelMoves) return
         lastPanelMain = main
         lastPanelEval = eval
-        OverlayService.update(main, eval)
+        lastPanelMoves = panelMoves
+        OverlayService.update(main, eval, panelMoves)
+    }
+
+    private fun resetMoves() {
+        moves.clear()
+        panelMoves = ""
+    }
+
+    private fun appendMove(mover: Char, san: String) {
+        moves.add(Pair(mover, san))
+        panelMoves = tailMoves(formatMoveList())
+    }
+
+    private fun formatMoveList(): String {
+        if (moves.isEmpty()) return ""
+        val sb = StringBuilder()
+        var num = 1
+        for (i in moves.indices) {
+            val mover = moves[i].first
+            val san = moves[i].second
+            if (mover == 'w') {
+                sb.append(num).append(". ").append(san).append(' ')
+            } else {
+                if (i == 0) sb.append(num).append("... ")
+                sb.append(san).append(' ')
+                num++
+            }
+        }
+        return sb.toString().trim()
+    }
+
+    /** Keeps the newest moves so the text fits in the panel. */
+    private fun tailMoves(full: String, max: Int = 140): String {
+        if (full.length <= max) return full
+        var cut = full.length - max
+        val space = full.indexOf(' ', cut)
+        if (space in 0 until full.length - 1) cut = space + 1
+        return "\u2026 " + full.substring(cut)
     }
 
     private fun panelOverlaps(rect: RectF): Boolean {
