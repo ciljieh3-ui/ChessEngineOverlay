@@ -28,7 +28,15 @@ import kotlin.math.max
 import kotlin.math.min
 
 class OverlayService : Service() {
-    data class ArrowState(val from: Int, val to: Int, val label: String, val rect: RectF, val flipped: Boolean)
+    data class ArrowState(
+        val from: Int,
+        val to: Int,
+        val label: String,
+        val rect: RectF,
+        val flipped: Boolean,
+        val from2: Int = -1,
+        val to2: Int = -1
+    )
 
     private var windowManager: WindowManager? = null
     private var panel: FrameLayout? = null
@@ -36,6 +44,7 @@ class OverlayService : Service() {
     private var arrowView: ArrowView? = null
     private var moveText: TextView? = null
     private var evalText: TextView? = null
+    private var movesText: TextView? = null
     private var btnRow: LinearLayout? = null
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("overlay", Context.MODE_PRIVATE) }
@@ -45,14 +54,17 @@ class OverlayService : Service() {
     companion object {
         @Volatile private var instance: OverlayService? = null
 
-        fun update(text: String, eval: String = "") {
-            instance?.handler?.post { instance?.setTexts(text, eval) }
+        fun update(text: String, eval: String = "", moves: String = "") {
+            instance?.handler?.post { instance?.setTexts(text, eval, moves) }
         }
 
-        fun setArrow(from: Int, to: Int, label: String, rect: RectF, flipped: Boolean) {
+        fun setArrow(
+            from: Int, to: Int, label: String, rect: RectF, flipped: Boolean,
+            from2: Int = -1, to2: Int = -1
+        ) {
             instance?.handler?.post {
                 instance?.arrowView?.let {
-                    it.state = ArrowState(from, to, label, RectF(rect), flipped)
+                    it.state = ArrowState(from, to, label, RectF(rect), flipped, from2, to2)
                     it.invalidate()
                 }
             }
@@ -88,9 +100,10 @@ class OverlayService : Service() {
         fun panelRect(): RectF? = instance?.panelRectCache
     }
 
-    private fun setTexts(main: String, eval: String) {
+    private fun setTexts(main: String, eval: String, moves: String) {
         moveText?.text = main
         evalText?.text = eval
+        movesText?.text = moves
     }
 
     override fun onCreate() {
@@ -134,7 +147,7 @@ class OverlayService : Service() {
 
     private fun addPanelWindow() {
         val w = prefs.getInt("panel_w", dp(230)).coerceAtLeast(dp(140))
-        val h = prefs.getInt("panel_h", dp(150)).coerceAtLeast(dp(90))
+        val h = prefs.getInt("panel_h", dp(200)).coerceAtLeast(dp(90))
         val lp = WindowManager.LayoutParams(
             w,
             h,
@@ -160,7 +173,7 @@ class OverlayService : Service() {
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         val mt = TextView(this).apply {
-            text = "—"
+            text = "\u2014"
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             maxLines = 2
@@ -172,20 +185,32 @@ class OverlayService : Service() {
             maxLines = 2
         }
         evalText = et
+        val mv = TextView(this).apply {
+            text = ""
+            setTextColor(Color.parseColor("#CBD5E1"))
+            maxLines = 8
+            setPadding(0, dp(2), 0, 0)
+        }
+        movesText = mv
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         btnRow = row
 
         val btnWb = makeButton("W/B") { sendBroadcast(Intent("com.phantom.chessengine.TOGGLE_SIDE").setPackage(packageName)) }
         val btnFlip = makeButton("FLIP") { sendBroadcast(Intent("com.phantom.chessengine.TOGGLE_FLIP").setPackage(packageName)) }
+        val btnLevel = makeButton("LVL") { sendBroadcast(Intent("com.phantom.chessengine.CYCLE_LEVEL").setPackage(packageName)) }
         val btnX = makeButton("X") {
             stopService(Intent(this@OverlayService, CaptureService::class.java))
             stopSelf()
         }
         row.addView(btnWb)
         row.addView(btnFlip)
+        row.addView(btnLevel)
         row.addView(btnX)
         content.addView(mt)
         content.addView(et)
+        content.addView(mv, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
         content.addView(row)
         root.addView(content, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
@@ -193,7 +218,7 @@ class OverlayService : Service() {
 
         // Resize grip at bottom-right corner.
         val grip = TextView(this).apply {
-            text = "◢"
+            text = "\u25E2"
             setTextColor(Color.parseColor("#CCFFFFFF"))
             gravity = Gravity.CENTER
         }
@@ -269,7 +294,8 @@ class OverlayService : Service() {
 
     private fun applyTextSizes(panelW: Int) {
         moveText?.setTextSize(TypedValue.COMPLEX_UNIT_PX, panelW * 0.13f)
-        evalText?.setTextSize(TypedValue.COMPLEX_UNIT_PX, panelW * 0.075f)
+        evalText?.setTextSize(TypedValue.COMPLEX_UNIT_PX, panelW * 0.068f)
+        movesText?.setTextSize(TypedValue.COMPLEX_UNIT_PX, panelW * 0.065f)
         btnRow?.let { row ->
             val bh = max(dp(26), (panelW * 0.16f).toInt())
             for (i in 0 until row.childCount) {
@@ -340,12 +366,11 @@ class OverlayService : Service() {
                 return PointF(rect.left + (col + 0.5f) * cw, rect.top + (row + 0.5f) * ch)
             }
 
-            val a = center(s.from)
-            val b = center(s.to)
-            val dx = b.x - a.x
-            val dy = b.y - a.y
-            val len = hypot(dx, dy)
-            if (len > 1f) {
+            fun drawArrow(a: PointF, b: PointF, color: Int, widthScale: Float) {
+                val dx = b.x - a.x
+                val dy = b.y - a.y
+                val len = hypot(dx, dy)
+                if (len <= 1f) return
                 val ux = dx / len
                 val uy = dy / len
                 val sx = a.x + ux * cell * 0.22f
@@ -353,7 +378,7 @@ class OverlayService : Service() {
                 val ex = b.x - ux * cell * 0.18f
                 val ey = b.y - uy * cell * 0.18f
                 val head = cell * 0.42f
-                val bodyW = cell * 0.13f
+                val bodyW = cell * 0.13f * widthScale
                 val bx = ex - ux * head * 0.75f
                 val by = ey - uy * head * 0.75f
                 val px = -uy
@@ -370,18 +395,25 @@ class OverlayService : Service() {
                 pStroke.strokeWidth = bodyW + cell * 0.06f
                 canvas.drawLine(sx, sy, bx, by, pStroke)
                 pStroke.strokeWidth = cell * 0.06f
-                pStroke.color = Color.parseColor("#B3000000")
                 canvas.drawPath(path, pStroke)
                 pFill.color = Color.parseColor("#B3000000")
                 canvas.drawPath(path, pFill)
-                // Green arrow pass.
-                pStroke.color = Color.parseColor("#E622C55E")
+                // Colour pass.
+                pStroke.color = color
                 pStroke.strokeWidth = bodyW
                 canvas.drawLine(sx, sy, bx, by, pStroke)
-                pFill.color = Color.parseColor("#E622C55E")
+                pFill.color = color
                 pStroke.strokeWidth = cell * 0.025f
                 canvas.drawPath(path, pFill)
                 canvas.drawPath(path, pStroke)
+            }
+
+            // Backup arrow first (blue), then the main arrow (green) on top.
+            if (s.from2 >= 0 && s.to2 >= 0) {
+                drawArrow(center(s.from2), center(s.to2), Color.parseColor("#E63B82F6"), 0.9f)
+            }
+            if (s.from >= 0 && s.to >= 0) {
+                drawArrow(center(s.from), center(s.to), Color.parseColor("#E622C55E"), 1f)
             }
 
             // Eval badge near the top-left inside the board.
